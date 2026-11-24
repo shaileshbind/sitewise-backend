@@ -1,10 +1,10 @@
 import { beforeAll, describe, expect, it } from 'vitest'
 
 import { getPool } from '@/rag/db/pool'
-import { CORE_DOWN, CORE_UP } from '@/rag/db/schema/coreSchema'
+import { RAG_SCHEMA_STEPS } from '@/rag/db/schema'
 import { checkReadiness } from '@/rag/ops/readiness'
 
-import { rawAs, resetSchema, seedClient } from './helpers'
+import { dropSchema, rawAs, resetSchema, seedClient } from './helpers'
 
 const ragObjects = async () =>
   (
@@ -15,16 +15,16 @@ const ragObjects = async () =>
     )
   ).rows.map((r) => r.name)
 
-describe('core migration', () => {
+describe('rag migrations', () => {
   it('down removes every rag_* object and up recreates them (repeatable)', async () => {
     await resetSchema()
     expect((await ragObjects()).length).toBeGreaterThan(10)
-    await getPool().query(CORE_DOWN)
+    await dropSchema()
     expect(await ragObjects()).toEqual([])
-    await getPool().query(CORE_UP)
-    await getPool().query(CORE_DOWN)
-    await getPool().query(CORE_UP)
-    expect(await ragObjects()).toContain('rag_clients')
+    for (const step of RAG_SCHEMA_STEPS) await getPool().query(step.up)
+    await dropSchema()
+    for (const step of RAG_SCHEMA_STEPS) await getPool().query(step.up)
+    expect(await ragObjects()).toEqual(expect.arrayContaining(['rag_clients', 'rag_documents', 'rag_crawl_urls']))
   })
 
   it('forces row-level security on every table with a project_id, except the append-only audit log policy set', async () => {

@@ -2,15 +2,19 @@ import { randomUUID } from 'node:crypto'
 
 import { createClient } from '@/rag/clients/service'
 import { getPool } from '@/rag/db/pool'
-import { CORE_DOWN, CORE_UP } from '@/rag/db/schema/coreSchema'
+import { RAG_SCHEMA_STEPS } from '@/rag/db/schema'
 import type { Resolver } from '@/rag/net/websiteUrl'
 import { createAdminContext, createProjectContext, type AdminContext, type ProjectContext } from '@/rag/tenancy/context'
 
 /** Fresh rag_* schema for a test file. */
 export async function resetSchema(): Promise<void> {
   const pool = getPool()
-  await pool.query(CORE_DOWN)
-  await pool.query(CORE_UP)
+  for (const step of [...RAG_SCHEMA_STEPS].reverse()) await pool.query(step.down)
+  for (const step of RAG_SCHEMA_STEPS) await pool.query(step.up)
+}
+
+export async function dropSchema(): Promise<void> {
+  for (const step of [...RAG_SCHEMA_STEPS].reverse()) await getPool().query(step.down)
 }
 
 export const publicResolver: Resolver = async () => ['93.184.216.34']

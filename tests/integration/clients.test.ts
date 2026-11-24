@@ -93,7 +93,13 @@ describe('two-step delete', () => {
     const { client } = await createClient(adminCtx(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
     await softDeleteClient(adminCtx(), client.projectId, { confirmName: 'Acme', graceDays: 0 })
     const purged = await purgeDeletedClients(systemCtx())
-    expect(purged).toEqual([{ projectId: client.projectId, deleted: { rag_credentials: 1, rag_clients: 1 } }])
+    expect(purged).toEqual([
+      {
+        projectId: client.projectId,
+        // The initial crawl job was queued at creation (and cancelled by the delete).
+        deleted: { rag_crawl_urls: 0, rag_crawl_jobs: 1, rag_documents: 0, rag_content_sources: 1, rag_credentials: 1, rag_clients: 1 },
+      },
+    ])
     expect(await purgeDeletedClients(systemCtx())).toEqual([])
   })
 })
