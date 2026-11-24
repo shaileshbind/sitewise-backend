@@ -1,5 +1,6 @@
 import * as migration_20261124_122956_initial from './20261124_122956_initial';
 import * as migration_20261124_130000_rag_core from './20261124_130000_rag_core';
+import * as migration_20261124_150000_rag_crawl from './20261124_150000_rag_crawl';
 
 export const migrations = [
   {
@@ -11,5 +12,10 @@ export const migrations = [
     up: migration_20261124_130000_rag_core.up,
     down: migration_20261124_130000_rag_core.down,
     name: '20261124_130000_rag_core'
+  },
+  {
+    up: migration_20261124_150000_rag_crawl.up,
+    down: migration_20261124_150000_rag_crawl.down,
+    name: '20261124_150000_rag_crawl'
   },
 ];

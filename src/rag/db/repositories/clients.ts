@@ -242,7 +242,14 @@ export async function listClientsDueForHardDelete(db: PlatformDb, limit: number)
  * test "hard delete covers every project table" fails if a table with a project_id column is missing from this list.
  * rag_audit_logs is deliberately absent: the deletion record must survive (ADR-013).
  */
-export const PROJECT_TABLES_DELETE_ORDER = ['rag_credentials', 'rag_clients'] as const
+export const PROJECT_TABLES_DELETE_ORDER = [
+  'rag_crawl_urls',
+  'rag_crawl_jobs',
+  'rag_documents',
+  'rag_content_sources',
+  'rag_credentials',
+  'rag_clients',
+] as const
 
 export async function hardDeleteClientData(db: PlatformDb, projectId: string): Promise<Record<string, number>> {
   const deleted: Record<string, number> = {}
