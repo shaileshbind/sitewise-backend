@@ -25,13 +25,15 @@ export const GET = adminRoute('clients.list', async ({ req, admin }) => {
 
 export const POST = adminRoute('clients.create', async ({ req, admin, requestId }) => {
   const input = await readJson(req, createClientSchema, 64 * 1024)
-  const { client, credential } = await createClient(admin, input)
+  const { client, credential, crawl } = await createClient(admin, input)
   return jsonResponse(
     {
       client,
       credential: credential.credential,
       // Shown once. Only its hash is stored; it cannot be retrieved again.
       secret: credential.token,
+      // The first crawl is queued and starts as soon as the worker picks it up.
+      crawl,
     },
     { status: 201, requestId },
   )

@@ -7,6 +7,8 @@ import { parseOr400 } from './route'
 
 export const projectIdParam = z.object({ projectId: z.uuid() })
 export const credentialIdParam = z.object({ credentialId: z.string().regex(/^\d{1,18}$/) })
+export const crawlIdParam = z.object({ crawlId: z.string().regex(/^\d{1,18}$/) })
+export const documentIdParam = z.object({ documentId: z.string().regex(/^\d{1,18}$/) })
 
 /** A malformed ID is reported as not found, the same as an unknown one. */
 export function parseParams<S extends z.ZodType>(schema: S, params: unknown): z.infer<S> {
