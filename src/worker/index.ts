@@ -1,0 +1,88 @@
+import { getCoreEnv } from '../rag/config/env'
+import { handleCrawlPage, handleCrawlPlan, type CrawlerDeps } from '../rag/crawler/worker'
+import { getPool } from '../rag/db/pool'
+import { dispatchPending, recoverStuckWork, runHardDeletes, runPrune, scheduleRecrawls } from '../rag/jobs/maintenance'
+import { createBoss, pgBossQueue } from '../rag/jobs/pgBossQueue'
+import type { JobPayloads } from '../rag/jobs/queue'
+import { log } from '../rag/logging/logger'
+import { checkReadiness } from '../rag/ops/readiness'
+
+/**
+ * Background worker: `npm run worker`. Runs separately from the web server (long crawls, no request time limits).
+ *
+ * - crawl.plan / crawl.page from pg-boss, with per-project fairness (groupConcurrency) and a global cap.
+ * - A dispatcher loop that turns database requests (transactional outbox) into queued work.
+ * - Scheduled maintenance: hard deletes, scheduled recrawls, stuck-task recovery, rate-limit pruning.
+ */
+
+const PAGE_CONCURRENCY = 8 // global, per worker process
+const PER_PROJECT_CONCURRENCY = 2 // across all worker processes
+const DISPATCH_INTERVAL_MS = 2_000
+
+async function main(): Promise<void> {
+  const env = getCoreEnv()
+  const ready = await checkReadiness()
+  if (!ready.ok) {
+    log.error('worker not starting: readiness checks failed', { checks: ready.checks })
+    process.exit(1)
+  }
+
+  const boss = await createBoss(env.DATABASE_URL)
+  boss.on('error', (err) => log.error('queue error', { err }))
+  const queue = pgBossQueue(boss)
+  const deps: CrawlerDeps = { queue }
+
+  await boss.work<JobPayloads['crawl.plan']>('crawl.plan', { batchSize: 1, localConcurrency: 2 }, async ([job]) => {
+    if (job) await handleCrawlPlan(job.data, deps)
+  })
+  await boss.work<JobPayloads['crawl.page']>(
+    'crawl.page',
+    { batchSize: 1, localConcurrency: PAGE_CONCURRENCY, groupConcurrency: PER_PROJECT_CONCURRENCY },
+    async ([job]) => {
+      if (job) await handleCrawlPage(job.data, deps)
+    },
+  )
+
+  const maintenance: [string, string, () => Promise<number>][] = [
+    ['maint.hard-delete', '*/15 * * * *', runHardDeletes],
+    ['maint.schedule-recrawls', '*/15 * * * *', scheduleRecrawls],
+    ['maint.recover', '*/5 * * * *', () => recoverStuckWork()],
+    ['maint.prune', '7 * * * *', runPrune],
+  ]
+  for (const [name, cron, fn] of maintenance) {
+    await boss.schedule(name, cron, {}, { singletonKey: name })
+    await boss.work(name, { batchSize: 1 }, async () => {
+      const n = await fn()
+      if (n) log.info('maintenance', { task: name, count: n })
+    })
+  }
+
+  let stopping = false
+  const tick = async () => {
+    if (stopping) return
+    try {
+      await dispatchPending(queue)
+    } catch (err) {
+      log.error('dispatch failed', { err })
+    }
+    if (!stopping) setTimeout(tick, DISPATCH_INTERVAL_MS)
+  }
+  void tick()
+
+  const shutdown = async (signal: string) => {
+    if (stopping) return
+    stopping = true
+    log.info('worker stopping', { signal })
+    await boss.stop({ graceful: true, timeout: 30_000 })
+    await getPool().end()
+    process.exit(0)
+  }
+  process.on('SIGINT', () => void shutdown('SIGINT'))
+  process.on('SIGTERM', () => void shutdown('SIGTERM'))
+  log.info('worker started', { pageConcurrency: PAGE_CONCURRENCY, perProjectConcurrency: PER_PROJECT_CONCURRENCY })
+}
+
+main().catch((err) => {
+  log.error('worker crashed', { err })
+  process.exit(1)
+})

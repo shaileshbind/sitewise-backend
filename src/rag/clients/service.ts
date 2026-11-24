@@ -1,6 +1,8 @@
 import { z } from 'zod'
 
 import { issueCredential, type IssuedCredential } from '../credentials/service'
+import { startCrawl, stopClientCrawls } from '../crawler/service'
+import type { CrawlJob } from '../db/repositories/crawl'
 import { aiConfigSchema, allowedOriginsSchema, indexingConfigSchema, retrievalConfigSchema } from '../domain/clientConfig'
 import { audit } from '../db/repositories/audit'
 import {
@@ -71,9 +73,9 @@ function rethrowWebsiteTaken(err: unknown): never {
   throw err
 }
 
-export type CreatedClient = { client: Client; credential: IssuedCredential }
+export type CreatedClient = { client: Client; credential: IssuedCredential; crawl: CrawlJob }
 
-/** Creates the client and its first secret key (returned once). The first crawl is queued by the crawler (Phase 4). */
+/** Creates the client, its first secret key (returned once) and queues its first crawl, all in one transaction. */
 export async function createClient(admin: AdminContext, input: z.infer<typeof createClientSchema>, resolve: Resolver = systemResolver): Promise<CreatedClient> {
   // DNS is checked before the transaction opens, so a slow resolver never holds a database connection.
   const site = await checkWebsite(input.websiteUrl, resolve)
@@ -87,7 +89,8 @@ export async function createClient(admin: AdminContext, input: z.infer<typeof cr
       details: { name: client.name, websiteUrl: client.websiteUrl },
     })
     const credential = await issueCredential(db, { projectId: client.projectId, kind: 'secret', label: 'Initial secret key' })
-    return { client, credential }
+    const crawl = await startCrawl(db, client.projectId, 'initial')
+    return { client, credential, crawl }
   })
 }
 
@@ -132,6 +135,8 @@ export async function changeClientStatus(admin: AdminContext, projectId: string,
     if (before.status === 'pending_deletion') throw new ApiError('conflict', 'Client is scheduled for deletion; restore it first')
     if (before.status === status) return before
     const updated = (await setClientStatus(db, projectId, status))!
+    // Deactivation pauses the client's crawl (data kept); reactivation leaves it paused until an admin resumes it.
+    if (status === 'inactive') await stopClientCrawls(db, projectId, 'pause')
     await audit(db, { action: status === 'active' ? 'client.activate' : 'client.deactivate', targetType: 'client', targetId: projectId, projectId })
     return updated
   })
@@ -157,6 +162,7 @@ export async function softDeleteClient(admin: AdminContext, projectId: string, i
     if (before.status === 'pending_deletion') throw new ApiError('conflict', 'Client is already scheduled for deletion')
     if (input.confirmName !== before.name) throw new ApiError('invalid_request', 'confirmName does not match the client name')
     const deleted = (await markClientDeleted(db, projectId, input.graceDays))!
+    await stopClientCrawls(db, projectId, 'cancel')
     await audit(db, {
       action: 'client.delete_requested',
       targetType: 'client',
