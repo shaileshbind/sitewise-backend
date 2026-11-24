@@ -8,6 +8,8 @@ export type JobPayloads = {
   'crawl.page': { projectId: string; crawlJobId: string; urlId: string }
   'cms.sync-record': { projectId: string; sourceId: string; collection: string; recordId: string }
   'cms.sync-page': { projectId: string; runId: string; collection: string; page: number; attempt: number }
+  'doc.index': { projectId: string; documentId: string }
+  'embed.reembed': { projectId: string; spaceId: number }
 }
 
 export type JobName = keyof JobPayloads

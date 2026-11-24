@@ -20,6 +20,8 @@ export const QUEUE_CONFIG: Record<JobName, { policy: 'standard' | 'exclusive'; r
   'crawl.page': { policy: 'standard', retryLimit: 3, expireInSeconds: 120 },
   'cms.sync-record': { policy: 'standard', retryLimit: 5, expireInSeconds: 120 },
   'cms.sync-page': { policy: 'standard', retryLimit: 3, expireInSeconds: 300 },
+  'doc.index': { policy: 'standard', retryLimit: 2, expireInSeconds: 600 },
+  'embed.reembed': { policy: 'exclusive', retryLimit: 2, expireInSeconds: 900 },
 }
 
 export async function createBoss(connectionString: string): Promise<PgBoss> {

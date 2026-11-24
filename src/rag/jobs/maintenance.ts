@@ -1,7 +1,9 @@
 import { purgeDeletedClients } from '../clients/service'
+import { providerAvailable } from '../ai/registry'
 import { enqueueRunPages } from '../cms/worker'
 import { startCrawl } from '../crawler/service'
 import { enqueuePages } from '../crawler/worker'
+import { claimPendingDocuments, listSpaces } from '../db/repositories/chunks'
 import { claimRunDispatches, claimSyncRequests, insertCmsRun, pruneWebhookNonces } from '../db/repositories/cms'
 import { claimDispatches, pendingUrlIds, recoverStuckUrls, requestDispatch } from '../db/repositories/crawl'
 import { withPlatformTx } from '../db/tx'
@@ -40,7 +42,21 @@ export async function dispatchPending(queue: JobQueue, batch = 20): Promise<numb
         requests.map((r) => ({ data: r, opts: { singletonKey: `cmsrec:${r.sourceId}:${r.collection}:${r.recordId}:${Date.now()}`, groupId: r.projectId } })),
       )
     }
-    return claimed.length + runs.length + requests.length
+    // Indexing: pending documents of clients whose embedding provider can run now; model changes in progress.
+    const spaces = await listSpaces(db)
+    const available = spaces.filter((s) => s.status !== 'retired' && providerAvailable(s)).map((s) => s.id)
+    const docs = await claimPendingDocuments(db, 50, available)
+    if (docs.length) {
+      await queue.sendMany('doc.index', docs.map((d) => ({ data: d, opts: { singletonKey: `index:${d.documentId}:${Date.now()}`, groupId: d.projectId } })))
+    }
+    const { rows: reembeds } = await db.query<{ project_id: string; reembed_target_space: number }>(
+      `SELECT project_id, reembed_target_space FROM rag_clients WHERE reembed_target_space = ANY($1::smallint[]) AND status = 'active'`,
+      [available],
+    )
+    for (const r of reembeds) {
+      await queue.send('embed.reembed', { projectId: r.project_id, spaceId: r.reembed_target_space }, { singletonKey: `reembed:${r.project_id}`, groupId: r.project_id })
+    }
+    return claimed.length + runs.length + requests.length + docs.length + reembeds.length
   })
 }
 

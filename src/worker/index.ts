@@ -1,6 +1,7 @@
 import { getCoreEnv } from '../rag/config/env'
 import { handleCmsSyncPage, handleCmsSyncRecord } from '../rag/cms/worker'
 import { handleCrawlPage, handleCrawlPlan, type CrawlerDeps } from '../rag/crawler/worker'
+import { handleDocIndex, handleReembed } from '../rag/indexing/worker'
 import { getPool } from '../rag/db/pool'
 import { dispatchPending, recoverStuckWork, runHardDeletes, runPrune, scheduleCmsReconciles, scheduleRecrawls } from '../rag/jobs/maintenance'
 import { createBoss, pgBossQueue } from '../rag/jobs/pgBossQueue'
@@ -50,6 +51,14 @@ async function main(): Promise<void> {
   })
   await boss.work<JobPayloads['cms.sync-page']>('cms.sync-page', { batchSize: 1, localConcurrency: 2, groupConcurrency: 1 }, async ([job]) => {
     if (job) await handleCmsSyncPage(job.data, deps)
+  })
+
+  // Embedding calls share the platform-wide provider budget (rag/ai/budget.ts); per-project fairness as above.
+  await boss.work<JobPayloads['doc.index']>('doc.index', { batchSize: 1, localConcurrency: 4, groupConcurrency: PER_PROJECT_CONCURRENCY }, async ([job]) => {
+    if (job) await handleDocIndex(job.data, deps)
+  })
+  await boss.work<JobPayloads['embed.reembed']>('embed.reembed', { batchSize: 1, localConcurrency: 1, groupConcurrency: 1 }, async ([job]) => {
+    if (job) await handleReembed(job.data, deps)
   })
 
   const maintenance: [string, string, () => Promise<number>][] = [
