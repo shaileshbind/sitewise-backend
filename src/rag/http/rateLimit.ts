@@ -1,0 +1,31 @@
+import { getPool } from '../db/pool'
+
+/**
+ * Fixed-window rate limiting shared by every app instance through Postgres (ADR-009). One upsert per check.
+ * Bucket keys are opaque strings such as `ip:203.0.113.7:admin` or `cred:42:search`.
+ */
+
+export type RateLimitResult = { allowed: boolean; remaining: number; retryAfterSeconds: number }
+
+export async function consumeRateLimit(key: string, limit: number, windowSeconds: number): Promise<RateLimitResult> {
+  const { rows } = await getPool().query<{ count: number; reset_in: number }>(
+    `WITH w AS (SELECT to_timestamp(floor(extract(epoch FROM now()) / $2::int) * $2::int) AS start)
+     INSERT INTO rag_rate_limits (bucket_key, window_start, count)
+     SELECT $1, w.start, 1 FROM w
+     ON CONFLICT (bucket_key, window_start) DO UPDATE SET count = rag_rate_limits.count + 1
+     RETURNING count, ceil(extract(epoch FROM (window_start + make_interval(secs => $2::int)) - now()))::int AS reset_in`,
+    [key, windowSeconds],
+  )
+  const row = rows[0]!
+  return {
+    allowed: row.count <= limit,
+    remaining: Math.max(0, limit - row.count),
+    retryAfterSeconds: Math.max(1, row.reset_in),
+  }
+}
+
+/** Drops windows older than an hour. Called opportunistically; a scheduled job takes over in Phase 4. */
+export async function pruneRateLimits(): Promise<number> {
+  const r = await getPool().query(`DELETE FROM rag_rate_limits WHERE window_start < now() - interval '1 hour'`)
+  return r.rowCount ?? 0
+}

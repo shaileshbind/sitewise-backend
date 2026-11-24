@@ -1,0 +1,73 @@
+import { z } from 'zod'
+
+/**
+ * Per-client configuration stored as JSON on rag_clients. Administrators set these; clients cannot. Every read from
+ * the database goes through the same schemas, so a malformed row is caught instead of trusted.
+ */
+
+export const aiConfigSchema = z
+  .object({
+    provider: z.enum(['gemini', 'openai', 'groq', 'mistral']).optional(),
+    chatModel: z.string().min(1).max(100).optional(),
+    temperature: z.number().min(0).max(1).optional(),
+    maxAnswerTokens: z.number().int().min(64).max(4096).optional(),
+    /** Appended to the platform system prompt; never replaces it. */
+    extraInstructions: z.string().max(2000).optional(),
+  })
+  .strict()
+
+export const indexingConfigSchema = z
+  .object({
+    maxPages: z.number().int().min(1).max(100_000).optional(),
+    maxDepth: z.number().int().min(0).max(50).optional(),
+    /** Consecutive misses (404/410/gone) before a tombstoned page's chunks are removed. */
+    missThreshold: z.number().int().min(1).max(10).optional(),
+    recrawlCron: z.string().max(100).optional(),
+    textSearchConfig: z.enum(['simple', 'english', 'french', 'german', 'spanish', 'italian', 'portuguese', 'dutch']).optional(),
+  })
+  .strict()
+
+export const retrievalConfigSchema = z
+  .object({
+    similarityThreshold: z.number().min(0).max(1).optional(),
+    topK: z.number().int().min(1).max(20).optional(),
+    perDocumentLimit: z.number().int().min(1).max(5).optional(),
+  })
+  .strict()
+
+export type AiConfig = z.infer<typeof aiConfigSchema>
+export type IndexingConfig = z.infer<typeof indexingConfigSchema>
+export type RetrievalConfig = z.infer<typeof retrievalConfigSchema>
+
+/**
+ * Browser origins allowed to use this client's publishable keys: exact `scheme://host[:port]`, no paths, no wildcards.
+ * Returns the canonical origin or null.
+ */
+export function normalizeOrigin(raw: string): string | null {
+  let url: URL
+  try {
+    url = new URL(raw.trim())
+  } catch {
+    return null
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null
+  if (url.username || url.password || url.hostname.includes('*')) return null
+  if ((url.pathname !== '/' && url.pathname !== '') || url.search || url.hash) return null
+  return url.origin
+}
+
+export const allowedOriginsSchema = z
+  .array(z.string().max(300))
+  .max(50)
+  .transform((list, ctx) => {
+    const out = new Set<string>()
+    for (const raw of list) {
+      const origin = normalizeOrigin(raw)
+      if (!origin) {
+        ctx.addIssue({ code: 'custom', message: `not an origin (scheme://host[:port]): ${raw.slice(0, 100)}` })
+        return z.NEVER
+      }
+      out.add(origin)
+    }
+    return [...out]
+  })

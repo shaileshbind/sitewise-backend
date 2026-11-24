@@ -1,0 +1,18 @@
+import { z } from 'zod'
+
+import { ApiError } from './errors'
+import { parseOr400 } from './route'
+
+/** Path parameter validation shared by the admin routes. */
+
+export const projectIdParam = z.object({ projectId: z.uuid() })
+export const credentialIdParam = z.object({ credentialId: z.string().regex(/^\d{1,18}$/) })
+
+/** A malformed ID is reported as not found, the same as an unknown one. */
+export function parseParams<S extends z.ZodType>(schema: S, params: unknown): z.infer<S> {
+  try {
+    return parseOr400(schema, params)
+  } catch {
+    throw new ApiError('not_found', 'Not found')
+  }
+}

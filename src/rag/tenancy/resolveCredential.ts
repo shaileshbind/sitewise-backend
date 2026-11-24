@@ -1,0 +1,87 @@
+import { hashCredential, hashesEqual } from '../crypto/credentialHash'
+import { getPepper } from '../crypto/keys'
+import { appendAudit } from '../db/repositories/audit'
+import { findCredentialForAuth, touchLastUsed } from '../db/repositories/credentials'
+import { withAuthTx, withProjectTx } from '../db/tx'
+import { parseToken } from '../credentials/token'
+import { createProjectContext, type ProjectContext, type RequestMeta } from './context'
+
+/**
+ * Bearer credential → ProjectContext (section 4). The project comes only from the stored credential; nothing in the
+ * request body or URL can choose it.
+ *
+ * Every failure looks the same to the caller (`unauthorized`), so responses don't reveal whether a prefix exists,
+ * a key was revoked, or a client was deactivated. The reason is kept for the audit log and server logs.
+ */
+
+export type AuthFailure =
+  | 'missing'
+  | 'malformed'
+  | 'unknown_prefix'
+  | 'wrong_secret'
+  | 'kind_mismatch'
+  | 'revoked'
+  | 'expired'
+  | 'client_inactive'
+  | 'missing_scope'
+  | 'origin_not_allowed'
+
+export type AuthResult = { ok: true; ctx: ProjectContext; allowedOrigins: string[] } | { ok: false; reason: AuthFailure }
+
+export type AuthRequest = {
+  authorization: string | null
+  /** Browser Origin header; required for publishable keys. */
+  origin: string | null
+  requiredScope: string
+  meta: RequestMeta
+}
+
+// Compared against when the prefix is unknown, so both paths do the same hashing work.
+const DUMMY_HASH = Buffer.alloc(32)
+
+export async function resolveCredential(req: AuthRequest): Promise<AuthResult> {
+  const header = req.authorization?.trim()
+  if (!header) return { ok: false, reason: 'missing' }
+  const m = /^Bearer\s+(\S+)$/i.exec(header)
+  const parsed = m ? parseToken(m[1]!) : null
+  if (!parsed) return { ok: false, reason: 'malformed' }
+
+  const found = await withAuthTx((db) => findCredentialForAuth(db, parsed.prefix))
+  if (!found) {
+    hashesEqual(hashCredential(getPepper(1), parsed.token), DUMMY_HASH)
+    return { ok: false, reason: 'unknown_prefix' }
+  }
+
+  const fail = async (reason: AuthFailure): Promise<AuthResult> => {
+    // A real credential was used and refused: record it against its project. The token itself is never stored.
+    await withAuthTx((db) =>
+      appendAudit(db, { actorType: 'anonymous', actorId: null }, req.meta, {
+        action: 'credential.auth_failed',
+        targetType: 'credential',
+        targetId: found.id,
+        projectId: found.projectId,
+        details: { reason, prefix: parsed.prefix },
+      }),
+    )
+    return { ok: false, reason }
+  }
+
+  if (!hashesEqual(hashCredential(getPepper(found.pepperVersion), parsed.token), found.hash)) return fail('wrong_secret')
+  if (found.kind !== parsed.kind) return fail('kind_mismatch')
+  const now = new Date()
+  if (found.revokedAt) return fail('revoked')
+  if (found.expiresAt && found.expiresAt <= now) return fail('expired')
+  if (found.overlapUntil && found.overlapUntil <= now) return fail('expired')
+  if (found.clientDeleted || found.clientStatus !== 'active') return fail('client_inactive')
+  if (!found.scopes.includes(req.requiredScope)) return fail('missing_scope')
+  if (found.kind === 'publishable' && (!req.origin || !found.allowedOrigins.includes(req.origin))) return fail('origin_not_allowed')
+
+  const ctx = createProjectContext({
+    projectId: found.projectId,
+    actor: { type: 'credential', credentialId: found.id, kind: found.kind },
+    scopes: found.scopes,
+    meta: req.meta,
+  })
+  await withProjectTx(ctx, (db) => touchLastUsed(db, found.id))
+  return { ok: true, ctx, allowedOrigins: found.allowedOrigins }
+}
