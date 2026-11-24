@@ -234,6 +234,16 @@ describe('safeFetch: redirects', () => {
     await blocked(f.fetch(u('site.test', `/redirect?to=${encodeURIComponent(u('other-client.test', '/ok'))}`), { accept: HTML_TYPES }), /leaves the site scope/)
   })
 
+  it('a credential (CMS API key) is sent only to its own origin, never after a redirect elsewhere', async () => {
+    const f = fetcher()
+    await f.fetch(u('site.test', `/redirect?to=${encodeURIComponent(u('www.site.test', '/ok'))}`), { accept: HTML_TYPES, authorization: 'users API-Key secret-key' })
+    const [first, second] = requests.slice(-2)
+    expect(first).toMatchObject({ host: `site.test:${port}`, authorization: 'users API-Key secret-key' })
+    expect(second).toMatchObject({ host: `www.site.test:${port}` })
+    expect(second!.authorization).toBeUndefined()
+    await f.close()
+  })
+
   it('redirect loops are capped', async () => {
     await blocked(fetcher().fetch(u('site.test', '/loop'), { accept: HTML_TYPES }), /more than 5 redirects/)
   })

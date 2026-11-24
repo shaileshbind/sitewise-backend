@@ -1,6 +1,7 @@
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 
+import { handleCmsSyncPage, handleCmsSyncRecord } from '@/rag/cms/worker'
 import { handleCrawlPage, handleCrawlPlan, type CrawlerDeps } from '@/rag/crawler/worker'
 import { startCrawl } from '@/rag/crawler/service'
 import { insertClient } from '@/rag/db/repositories/clients'
@@ -35,6 +36,8 @@ export async function drain(queue: MemoryQueue, deps: CrawlerDeps, opts: { maxSt
     }
     const job = queue.jobs.shift()!
     if (job.name === 'crawl.plan') await handleCrawlPlan(job.data as JobPayloads['crawl.plan'], deps)
+    else if (job.name === 'cms.sync-record') await handleCmsSyncRecord(job.data as JobPayloads['cms.sync-record'], deps)
+    else if (job.name === 'cms.sync-page') await handleCmsSyncPage(job.data as JobPayloads['cms.sync-page'], deps)
     else {
       await handleCrawlPage(job.data as JobPayloads['crawl.page'], deps)
       pages++
