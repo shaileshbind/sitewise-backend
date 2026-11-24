@@ -243,6 +243,9 @@ export async function listClientsDueForHardDelete(db: PlatformDb, limit: number)
  * rag_audit_logs is deliberately absent: the deletion record must survive (ADR-013).
  */
 export const PROJECT_TABLES_DELETE_ORDER = [
+  'rag_webhook_nonces',
+  'rag_cms_sync_requests',
+  'rag_cms_sync_runs',
   'rag_crawl_urls',
   'rag_crawl_jobs',
   'rag_documents',
