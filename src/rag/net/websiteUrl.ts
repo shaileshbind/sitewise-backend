@@ -1,7 +1,7 @@
 import { lookup } from 'node:dns/promises'
 import ipaddr from 'ipaddr.js'
 
-import { checkIp } from './ipPolicy'
+import { checkIp, type IpVerdict } from './ipPolicy'
 
 /**
  * Validation and canonical form of a client's primary website URL (section 5). Runs when a client is created or its
@@ -21,7 +21,11 @@ const BLOCKED_SUFFIXES = ['.localhost', '.local', '.internal', '.lan', '.home', 
 const BLOCKED_HOSTS = new Set(['localhost', 'metadata', 'metadata.google.internal'])
 const DEFAULT_PORTS: Record<string, string> = { 'http:': '80', 'https:': '443' }
 
-export type UrlPolicy = { allowedPorts?: readonly number[] }
+export type UrlPolicy = {
+  allowedPorts?: readonly number[]
+  /** Address policy override for tests (a loopback fixture); production always uses checkIp. */
+  checkAddress?: (ip: string) => IpVerdict
+}
 
 /** Syntax and host-name checks only (no DNS). Returns the canonical URL. */
 export function normalizeWebsiteUrl(input: string, policy: UrlPolicy = {}): { ok: true; url: URL } | { ok: false; reason: string } {
@@ -61,10 +65,14 @@ export function normalizeWebsiteUrl(input: string, policy: UrlPolicy = {}): { ok
 }
 
 /** Every address the host resolves to must be public; one private answer rejects the host. */
-export async function checkHostResolves(host: string, resolve: Resolver): Promise<{ ok: true; addresses: string[] } | { ok: false; reason: string }> {
+export async function checkHostResolves(
+  host: string,
+  resolve: Resolver,
+  check: (ip: string) => IpVerdict = checkIp,
+): Promise<{ ok: true; addresses: string[] } | { ok: false; reason: string }> {
   const bare = host.replace(/^\[|\]$/g, '')
   if (ipaddr.isValid(bare)) {
-    const v = checkIp(bare)
+    const v = check(bare)
     return v.allowed ? { ok: true, addresses: [v.address] } : { ok: false, reason: `host is a ${v.reason}` }
   }
   let addresses: string[]
@@ -75,7 +83,7 @@ export async function checkHostResolves(host: string, resolve: Resolver): Promis
   }
   if (addresses.length === 0) return { ok: false, reason: 'host does not resolve' }
   for (const a of addresses) {
-    const v = checkIp(a)
+    const v = check(a)
     if (!v.allowed) return { ok: false, reason: `host resolves to a ${v.reason}` }
   }
   return { ok: true, addresses }
@@ -84,7 +92,7 @@ export async function checkHostResolves(host: string, resolve: Resolver): Promis
 export async function validateWebsiteUrl(input: string, resolve: Resolver = systemResolver, policy: UrlPolicy = {}): Promise<WebsiteUrlResult> {
   const normalized = normalizeWebsiteUrl(input, policy)
   if (!normalized.ok) return normalized
-  const resolved = await checkHostResolves(normalized.url.hostname, resolve)
+  const resolved = await checkHostResolves(normalized.url.hostname, resolve, policy.checkAddress)
   if (!resolved.ok) return resolved
   return { ok: true, url: normalized.url.toString(), host: normalized.url.hostname, addresses: resolved.addresses }
 }

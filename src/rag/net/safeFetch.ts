@@ -14,7 +14,8 @@ import { normalizeWebsiteUrl, systemResolver, type Resolver } from './websiteUrl
  *   the address that was checked. There is no window between check and use, so DNS rebinding cannot swap it.
  * - Redirects are followed by hand: each hop is re-checked (URL, scope, and again DNS at connect time), capped.
  * - Response size is capped before and after decompression; only one content-encoding is accepted.
- * - Only expected content types; no cookies or credentials are ever sent.
+ * - Only expected content types; no cookies are ever sent. The one credential that is ever sent, a client's read-only
+ *   CMS key, goes only to the exact origin it belongs to and is dropped if a redirect leaves that origin.
  */
 
 export class FetchBlockedError extends Error {
@@ -72,6 +73,7 @@ export type SafeResponse = {
 export const HTML_TYPES = ['text/html', 'application/xhtml+xml'] as const
 export const SITEMAP_TYPES = ['application/xml', 'text/xml', 'application/rss+xml', 'application/gzip', 'application/x-gzip', 'text/plain'] as const
 export const TEXT_TYPES = ['text/plain'] as const
+export const JSON_TYPES = ['application/json'] as const
 
 const DEFAULTS = {
   maxRedirects: 5,
@@ -156,7 +158,7 @@ export function createSafeFetcher(policy: SafeFetchPolicy) {
     return url
   }
 
-  async function fetchOnce(url: URL, accept: readonly string[], conditional: ConditionalHeaders, signal: AbortSignal) {
+  async function fetchOnce(url: URL, accept: readonly string[], conditional: ConditionalHeaders, signal: AbortSignal, authorization: string | null) {
     const headers: Record<string, string> = {
       'user-agent': policy.userAgent,
       accept: accept.join(', ') + ', */*;q=0.1',
@@ -165,6 +167,7 @@ export function createSafeFetcher(policy: SafeFetchPolicy) {
     }
     if (conditional.etag) headers['if-none-match'] = conditional.etag
     if (conditional.lastModified) headers['if-modified-since'] = conditional.lastModified
+    if (authorization) headers.authorization = authorization
     try {
       // undici's request() never follows redirects on its own; fetchUrl handles them hop by hop.
       return await request(url, { method: 'GET', headers, dispatcher: agent, signal })
@@ -202,14 +205,19 @@ export function createSafeFetcher(policy: SafeFetchPolicy) {
    * GET with manual redirects. Returns 2xx and 304 responses, and 404/410 so the crawler can tombstone pages.
    * Other statuses throw FetchFailedError (retryable for 429/5xx).
    */
-  async function fetchUrl(raw: string, opts: { accept: readonly string[]; conditional?: ConditionalHeaders }): Promise<SafeResponse> {
+  async function fetchUrl(
+    raw: string,
+    opts: { accept: readonly string[]; conditional?: ConditionalHeaders; authorization?: string },
+  ): Promise<SafeResponse> {
     const signal = AbortSignal.timeout(p.totalTimeoutMs)
     const redirects: string[] = []
     let current = checkUrl(raw)
+    const authOrigin = current.origin
     if (!policy.inScope(current)) throw new FetchBlockedError('URL is outside the site scope', raw)
 
     for (let hop = 0; ; hop++) {
-      const res = await fetchOnce(current, opts.accept, hop === 0 ? (opts.conditional ?? {}) : {}, signal)
+      const auth = opts.authorization && current.origin === authOrigin ? opts.authorization : null
+      const res = await fetchOnce(current, opts.accept, hop === 0 ? (opts.conditional ?? {}) : {}, signal, auth)
       const status = res.statusCode
       const header = (name: string) => {
         const v = res.headers[name]

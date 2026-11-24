@@ -161,6 +161,14 @@ function joinBlocks(blocks: Block[]): string {
   return out.length > MAX_BODY_CHARS ? out.slice(0, MAX_BODY_CHARS) : out
 }
 
+/** An HTML fragment (e.g. a CMS field holding HTML) → structured text, with the same hidden-content stripping. */
+export function htmlToText(html: string): string {
+  const { document } = parseHTML(`<!doctype html><html><body>${html}</body></html>`)
+  const body = (document as unknown as { body: DomElement }).body
+  stripHidden(body)
+  return joinBlocks(toBlocks(body))
+}
+
 function robotsDirectives(values: (string | null)[]): { noindex: boolean; nofollow: boolean } {
   const all = values.filter(Boolean).join(',').toLowerCase()
   return { noindex: /\b(noindex|none)\b/.test(all), nofollow: /\b(nofollow|none)\b/.test(all) }

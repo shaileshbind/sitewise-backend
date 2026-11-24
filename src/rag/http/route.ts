@@ -71,6 +71,18 @@ export function route<P = Record<string, never>>(opts: RouteOptions, handler: (a
 
 /** Reads and validates a JSON body with a hard size cap (checked on the bytes actually received, not just the header). */
 export async function readJson<S extends z.ZodType>(req: Request, schema: S, maxBytes: number): Promise<z.infer<S>> {
+  const raw = await readRawBody(req, maxBytes)
+  let data: unknown
+  try {
+    data = JSON.parse(raw)
+  } catch {
+    throw new ApiError('invalid_request', 'Body is not valid JSON')
+  }
+  return parseOr400(schema, data)
+}
+
+/** The exact request body as text (needed to verify signatures), JSON content type only, size-capped. */
+export async function readRawBody(req: Request, maxBytes: number): Promise<string> {
   const type = req.headers.get('content-type') ?? ''
   if (!/^application\/json\b/i.test(type)) throw new ApiError('unsupported_media_type', 'Content-Type must be application/json')
   const declared = Number(req.headers.get('content-length') ?? '0')
@@ -91,13 +103,7 @@ export async function readJson<S extends z.ZodType>(req: Request, schema: S, max
       chunks.push(value)
     }
   }
-  let data: unknown
-  try {
-    data = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-  } catch {
-    throw new ApiError('invalid_request', 'Body is not valid JSON')
-  }
-  return parseOr400(schema, data)
+  return Buffer.concat(chunks).toString('utf8')
 }
 
 export function parseOr400<S extends z.ZodType>(schema: S, data: unknown): z.infer<S> {
