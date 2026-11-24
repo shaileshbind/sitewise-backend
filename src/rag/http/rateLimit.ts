@@ -24,8 +24,11 @@ export async function consumeRateLimit(key: string, limit: number, windowSeconds
   }
 }
 
-/** Drops windows older than an hour. Called opportunistically; a scheduled job takes over in Phase 4. */
+/** Drops finished windows: minute-scale ones after an hour, daily ones (keys ending ":day") after two days. */
 export async function pruneRateLimits(): Promise<number> {
-  const r = await getPool().query(`DELETE FROM rag_rate_limits WHERE window_start < now() - interval '1 hour'`)
+  const r = await getPool().query(
+    `DELETE FROM rag_rate_limits
+     WHERE window_start < now() - CASE WHEN bucket_key LIKE '%:day' THEN interval '2 days' ELSE interval '1 hour' END`,
+  )
   return r.rowCount ?? 0
 }
