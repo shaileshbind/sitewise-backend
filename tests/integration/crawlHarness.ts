@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net'
 
 import { handleCmsSyncPage, handleCmsSyncRecord } from '@/rag/cms/worker'
 import { handleCrawlPage, handleCrawlPlan, type CrawlerDeps } from '@/rag/crawler/worker'
+import { handleDocIndex, handleReembed } from '@/rag/indexing/worker'
 import { startCrawl } from '@/rag/crawler/service'
 import { insertClient } from '@/rag/db/repositories/clients'
 import { ensureWebsiteSource, type CrawlKind } from '@/rag/db/repositories/crawl'
@@ -38,6 +39,8 @@ export async function drain(queue: MemoryQueue, deps: CrawlerDeps, opts: { maxSt
     if (job.name === 'crawl.plan') await handleCrawlPlan(job.data as JobPayloads['crawl.plan'], deps)
     else if (job.name === 'cms.sync-record') await handleCmsSyncRecord(job.data as JobPayloads['cms.sync-record'], deps)
     else if (job.name === 'cms.sync-page') await handleCmsSyncPage(job.data as JobPayloads['cms.sync-page'], deps)
+    else if (job.name === 'doc.index') await handleDocIndex(job.data as JobPayloads['doc.index'], deps)
+    else if (job.name === 'embed.reembed') await handleReembed(job.data as JobPayloads['embed.reembed'], deps)
     else {
       await handleCrawlPage(job.data as JobPayloads['crawl.page'], deps)
       pages++

@@ -98,13 +98,16 @@ describe('two-step delete', () => {
         projectId: client.projectId,
         // The initial crawl job was queued at creation (and cancelled by the delete).
         deleted: {
+          rag_chunk_vectors_s1: 0,
           rag_webhook_nonces: 0,
           rag_cms_sync_requests: 0,
           rag_cms_sync_runs: 0,
           rag_crawl_urls: 0,
           rag_crawl_jobs: 1,
+          rag_document_chunks: 0,
           rag_documents: 0,
           rag_content_sources: 1,
+          rag_usage_events: 0,
           rag_credentials: 1,
           rag_clients: 1,
         },

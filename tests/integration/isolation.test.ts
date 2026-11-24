@@ -2,9 +2,9 @@ import { beforeEach, describe, expect, it } from 'vitest'
 
 import { purgeDeletedClients, softDeleteClient } from '@/rag/clients/service'
 import { getPool } from '@/rag/db/pool'
-import { getOwnClient, PROJECT_TABLES_DELETE_ORDER } from '@/rag/db/repositories/clients'
+import { getOwnClient, PROJECT_TABLES_DELETE_ORDER, vectorTables } from '@/rag/db/repositories/clients'
 import { listOwnCredentials, touchLastUsed } from '@/rag/db/repositories/credentials'
-import { withProjectTx } from '@/rag/db/tx'
+import { withPlatformTx, withProjectTx } from '@/rag/db/tx'
 import { resolveCredential } from '@/rag/tenancy/resolveCredential'
 
 import { adminCtx, meta, projectCtx, rawAs, resetSchema, seedClient, systemCtx, type SeededClient } from './helpers'
@@ -120,6 +120,7 @@ describe('deletion', () => {
       `SELECT table_name FROM information_schema.columns
        WHERE table_schema = 'public' AND column_name = 'project_id' AND table_name LIKE 'rag\\_%' AND table_name <> 'rag_audit_logs'`,
     )
-    expect(new Set(rows.map((r) => r.table_name))).toEqual(new Set(PROJECT_TABLES_DELETE_ORDER))
+    const vectors = await withPlatformTx(systemCtx(), (db) => vectorTables(db))
+    expect(new Set(rows.map((r) => r.table_name))).toEqual(new Set([...PROJECT_TABLES_DELETE_ORDER, ...vectors]))
   })
 })
