@@ -1,0 +1,76 @@
+/**
+ * Crawl URL rules (section 6, step 4): canonical form, host scope and which links are worth fetching.
+ * Pure functions; the network-level checks (DNS, IP, ports) live in net/safeFetch.
+ */
+
+const TRACKING_PARAMS = new Set(['gclid', 'dclid', 'fbclid', 'msclkid', 'yclid', 'twclid', 'igshid', 'mc_cid', 'mc_eid', '_ga', '_gl', '_hsenc', '_hsmi', 'ref_src'])
+const TRACKING_PREFIXES = ['utm_', 'pk_', 'mtm_']
+
+/** File types that are never HTML pages; skipped before any request is made. */
+const SKIP_EXTENSIONS =
+  /\.(?:jpe?g|png|gif|webp|avif|svg|ico|bmp|tiff?|mp3|mp4|m4a|m4v|mov|avi|wmv|webm|ogg|wav|flac|pdf|docx?|xlsx?|pptx?|odt|ods|zip|rar|7z|gz|tgz|tar|bz2|exe|dmg|msi|apk|iso|css|js|mjs|json|woff2?|ttf|otf|eot|rss|atom)$/i
+
+export const MAX_URL_LENGTH = 2048
+
+/**
+ * Canonical form used as the frontier and document key: absolute http(s), lower-case host, no default port, no
+ * fragment, no credentials, tracking parameters removed, remaining parameters sorted. Returns null for anything
+ * that is not a crawlable web URL.
+ */
+export function normalizeCrawlUrl(raw: string, base?: string): string | null {
+  let url: URL
+  try {
+    url = base ? new URL(raw.trim(), base) : new URL(raw.trim())
+  } catch {
+    return null
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+  if (url.username || url.password) return null
+  url.hash = ''
+  url.hostname = url.hostname.toLowerCase().replace(/\.$/, '')
+  if ((url.protocol === 'http:' && url.port === '80') || (url.protocol === 'https:' && url.port === '443')) url.port = ''
+
+  const kept = [...url.searchParams.entries()].filter(([k]) => {
+    const key = k.toLowerCase()
+    return !TRACKING_PARAMS.has(key) && !TRACKING_PREFIXES.some((p) => key.startsWith(p))
+  })
+  kept.sort(([a, av], [b, bv]) => (a === b ? av.localeCompare(bv) : a.localeCompare(b)))
+  url.search = kept.length ? `?${new URLSearchParams(kept).toString()}` : ''
+  // Collapse duplicate slashes in the path, which some sites produce in links.
+  url.pathname = url.pathname.replace(/\/{2,}/g, '/')
+
+  const out = url.toString()
+  return out.length > MAX_URL_LENGTH ? null : out
+}
+
+export type HostScope = { host: string; includeSubdomains: boolean }
+
+const stripWww = (h: string) => (h.startsWith('www.') ? h.slice(4) : h)
+
+/**
+ * Whether a host belongs to the client's site. The `www.` and bare forms of the site host are always the same site;
+ * other subdomains only when the client opted in. Nothing else, ever: this is what keeps one client's crawl off
+ * another client's domain.
+ */
+export function inHostScope(hostname: string, scope: HostScope): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, '')
+  const site = stripWww(scope.host.toLowerCase())
+  if (stripWww(host) === site) return true
+  return scope.includeSubdomains && host.endsWith(`.${site}`)
+}
+
+export function inScope(url: string, scope: HostScope): boolean {
+  try {
+    return inHostScope(new URL(url).hostname, scope)
+  } catch {
+    return false
+  }
+}
+
+export function looksLikeNonHtml(url: string): boolean {
+  try {
+    return SKIP_EXTENSIONS.test(new URL(url).pathname)
+  } catch {
+    return true
+  }
+}

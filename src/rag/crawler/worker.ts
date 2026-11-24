@@ -1,0 +1,366 @@
+import { createHash } from 'node:crypto'
+
+import { getCoreEnv } from '../config/env'
+import { getOwnClient, type Client } from '../db/repositories/clients'
+import {
+  addToFrontier,
+  ensureWebsiteSource,
+  finishUrl,
+  getCrawlJob,
+  getFrontierUrl,
+  markUrlFetching,
+  openUrlCount,
+  saveRobots,
+  setUrlPending,
+  skipOpenUrls,
+  transitionJob,
+  requestDispatch,
+  type CrawlJob,
+  type NewFrontierUrl,
+} from '../db/repositories/crawl'
+import { findWebsiteDocument, markDocumentSeen, missUnseenWebsiteDocuments, recordMiss, upsertWebsiteDocument } from '../db/repositories/documents'
+import { withProjectTx, type ProjectDb } from '../db/tx'
+import { consumeRateLimit } from '../http/rateLimit'
+import { backoffSeconds, type JobPayloads, type JobQueue } from '../jobs/queue'
+import { log } from '../logging/logger'
+import type { IpVerdict } from '../net/ipPolicy'
+import { createSafeFetcher, FetchBlockedError, FetchFailedError, HTML_TYPES, SITEMAP_TYPES, TEXT_TYPES, type SafeFetcher } from '../net/safeFetch'
+import type { Resolver } from '../net/websiteUrl'
+import { createProjectContext, type ProjectContext } from '../tenancy/context'
+import { extractPage } from './extract'
+import { parseRobots, productToken, type RobotsRules } from './robots'
+import { MAX_SITEMAP_FILES, MAX_SITEMAP_URLS, parseSitemap } from './sitemap'
+import { inHostScope, looksLikeNonHtml, normalizeCrawlUrl, type HostScope } from './urls'
+
+/**
+ * Crawl job handlers (section 6). Each task is small and resumable: `crawl.plan` reads robots.txt and sitemaps and
+ * seeds the frontier; each `crawl.page` fetches and processes one URL. All state lives in rag_crawl_jobs /
+ * rag_crawl_urls, so pause, resume, cancel and crashes are safe between tasks.
+ *
+ * Every task re-loads the client in a project-scoped transaction and stops if the client is no longer active.
+ * The fetch is scoped to the client's own host: a project ID in a payload can't point a crawl at another site,
+ * because the URL always comes from that project's own rows.
+ */
+
+export type CrawlerDeps = {
+  queue: JobQueue
+  /** Minimum gap between requests to one host. Robots Crawl-delay raises it (capped at 10 s). */
+  minDelayMs?: number
+  maxAttempts?: number
+  missThreshold?: number
+  // Network overrides for tests (a loopback fixture site). Production uses the defaults.
+  resolver?: Resolver
+  checkAddress?: (ip: string) => IpVerdict
+  allowedPorts?: readonly number[]
+}
+
+const DEFAULT_MIN_DELAY_MS = 1_000
+const DEFAULT_MAX_ATTEMPTS = 3
+const DEFAULT_MISS_THRESHOLD = 3
+const MIN_TEXT_CHARS = 50
+
+const systemContext = (projectId: string, job: string): ProjectContext =>
+  createProjectContext({ projectId, actor: { type: 'system', job }, scopes: [], meta: { requestId: `job_${job}`, ip: null } })
+
+const scopeOf = (client: Client): HostScope => ({ host: client.websiteHost, includeSubdomains: client.includeSubdomains })
+
+function fetcherFor(client: Client, deps: CrawlerDeps): SafeFetcher {
+  const scope = scopeOf(client)
+  return createSafeFetcher({
+    userAgent: getCoreEnv().CRAWLER_USER_AGENT,
+    inScope: (u) => inHostScope(u.hostname, scope),
+    resolver: deps.resolver,
+    checkAddress: deps.checkAddress,
+    allowedPorts: deps.allowedPorts,
+  })
+}
+
+export const pageSingletonKey = (urlId: string, attempt: number) => `page:${urlId}:${attempt}`
+
+export async function enqueuePages(queue: JobQueue, projectId: string, crawlJobId: string, urls: { id: string; attempts?: number; delaySeconds?: number }[]): Promise<void> {
+  if (urls.length === 0) return
+  await queue.sendMany(
+    'crawl.page',
+    urls.map((u) => ({
+      data: { projectId, crawlJobId, urlId: u.id },
+      opts: { singletonKey: pageSingletonKey(u.id, u.attempts ?? 0), groupId: projectId, startAfterSeconds: u.delaySeconds },
+    })),
+  )
+}
+
+// Robots rules are parsed once per job per worker process.
+const robotsCache = new Map<string, RobotsRules>()
+function robotsFor(job: CrawlJob & { robotsTxt: string | null }, userAgent: string): RobotsRules {
+  let rules = robotsCache.get(job.id)
+  if (!rules) {
+    const origin = new URL(job.seedUrl).origin
+    rules = parseRobots(`${origin}/robots.txt`, job.robotsStatus, job.robotsTxt, userAgent)
+    if (robotsCache.size > 200) robotsCache.delete(robotsCache.keys().next().value!)
+    robotsCache.set(job.id, rules)
+  }
+  return rules
+}
+
+/** Client gone inactive mid-crawl: its job pauses (data kept); a deleted client's job is cancelled. */
+async function stopForClient(db: ProjectDb, job: CrawlJob, client: Client | null): Promise<void> {
+  if (!client || client.status === 'pending_deletion') {
+    await transitionJob(db, job.projectId, job.id, ['queued', 'running', 'paused'], 'cancelled', { finished: true, error: 'Client deleted' })
+    await skipOpenUrls(db, job.projectId, job.id, 'client deleted')
+  } else {
+    await transitionJob(db, job.projectId, job.id, ['queued', 'running'], 'paused', { error: 'Client inactive' })
+  }
+}
+
+// --- crawl.plan ----------------------------------------------------------------------------------------------------
+
+export async function handleCrawlPlan(data: JobPayloads['crawl.plan'], deps: CrawlerDeps): Promise<void> {
+  const ctx = systemContext(data.projectId, 'crawl.plan')
+  const start = await withProjectTx(ctx, async (db) => {
+    const client = await getOwnClient(db)
+    const job = await getCrawlJob(db, data.crawlJobId, { forUpdate: true })
+    if (!job || job.state !== 'queued') return null
+    if (!client || client.status !== 'active') {
+      await stopForClient(db, job, client)
+      return null
+    }
+    const running = await transitionJob(db, job.projectId, job.id, ['queued'], 'running', { started: true })
+    return running ? { client, job: running } : null
+  })
+  if (!start) return
+
+  const { client, job } = start
+  const userAgent = getCoreEnv().CRAWLER_USER_AGENT
+  const fetcher = fetcherFor(client, deps)
+  const seed = new URL(job.seedUrl)
+  const robotsUrl = `${seed.origin}/robots.txt`
+  try {
+    // robots.txt first (RFC 9309): 4xx = no rules, 5xx/unreachable = stop.
+    let robotsStatus: number | null = null
+    let robotsBody: string | null = null
+    try {
+      const res = await fetcher.fetch(robotsUrl, { accept: [...TEXT_TYPES, ...HTML_TYPES] })
+      robotsStatus = res.status === 304 ? 200 : res.status
+      // An HTML "robots.txt" is a soft 404 page, not rules.
+      robotsBody = res.status === 200 && res.contentType === 'text/plain' ? res.body.toString('utf8') : ''
+      if (res.status === 200 && res.contentType !== 'text/plain') robotsStatus = 404
+    } catch (err) {
+      if (err instanceof FetchBlockedError && /outside the site scope|redirect leaves/.test(err.reason)) robotsStatus = 404
+      else robotsStatus = null
+    }
+    const rules = parseRobots(robotsUrl, robotsStatus, robotsBody, userAgent)
+    if (robotsStatus === null || robotsStatus >= 500) {
+      await withProjectTx(ctx, async (db) => {
+        await saveRobots(db, job.id, { status: robotsStatus, body: null, crawlDelayMs: 0 })
+        await transitionJob(db, job.projectId, job.id, ['running'], 'failed', { finished: true, error: 'robots.txt could not be fetched; crawling is not allowed until it can' })
+      })
+      return
+    }
+
+    // Sitemaps: those named in robots.txt plus /sitemap.xml, following nested indexes.
+    const scope = scopeOf(client)
+    const seeds: NewFrontierUrl[] = []
+    const seedUrl = normalizeCrawlUrl(job.seedUrl)
+    if (seedUrl) seeds.push({ url: seedUrl, depth: 0, discoveredFrom: 'seed' })
+    const queueSm = [...new Set([...rules.sitemaps, `${seed.origin}/sitemap.xml`].map((s) => normalizeCrawlUrl(s)).filter((s): s is string => !!s))]
+    const seenSm = new Set<string>()
+    while (queueSm.length && seenSm.size < MAX_SITEMAP_FILES && seeds.length < Math.min(job.maxPages, MAX_SITEMAP_URLS)) {
+      const sm = queueSm.shift()!
+      if (seenSm.has(sm) || !inHostScope(new URL(sm).hostname, scope)) continue
+      seenSm.add(sm)
+      try {
+        const res = await fetcher.fetch(sm, { accept: SITEMAP_TYPES })
+        if (res.status !== 200) continue
+        const parsed = parseSitemap(res.body)
+        for (const child of parsed.sitemaps) {
+          const n = normalizeCrawlUrl(child, sm)
+          if (n) queueSm.push(n)
+        }
+        for (const entry of parsed.urls) {
+          const n = normalizeCrawlUrl(entry.loc, sm)
+          if (!n || !inHostScope(new URL(n).hostname, scope) || looksLikeNonHtml(n) || !rules.isAllowed(n)) continue
+          seeds.push({ url: n, depth: 0, discoveredFrom: 'sitemap', sitemapLastmod: entry.lastmod })
+        }
+      } catch (err) {
+        log.info('sitemap skipped', { projectId: job.projectId, crawlJobId: job.id, reason: (err as Error).message })
+      }
+    }
+
+    await withProjectTx(ctx, async (db) => {
+      const locked = await getCrawlJob(db, job.id, { forUpdate: true })
+      if (!locked || locked.state !== 'running') return
+      await ensureWebsiteSource(db, job.projectId)
+      await saveRobots(db, job.id, { status: robotsStatus, body: robotsBody, crawlDelayMs: rules.crawlDelayMs })
+      const { added } = await addToFrontier(db, locked, seeds)
+      if (added.length === 0) {
+        await transitionJob(db, job.projectId, job.id, ['running'], 'failed', { finished: true, error: 'Nothing to crawl: the start URL is disallowed or invalid' })
+        return
+      }
+      // The dispatcher enqueues the page tasks (one place that knows how to resume a job).
+      await requestDispatch(db, job.projectId, job.id)
+    })
+  } finally {
+    await fetcher.close()
+  }
+}
+
+// --- crawl.page ----------------------------------------------------------------------------------------------------
+
+const sha256 = (s: string) => createHash('sha256').update(s, 'utf8').digest()
+
+type PageOutcome =
+  | { kind: 'requeue'; delaySeconds: number; attempts: number; refund: boolean; error?: string }
+  | { kind: 'finish'; status: 'done' | 'unchanged' | 'skipped' | 'failed' | 'blocked' | 'gone'; httpStatus?: number; finalUrl?: string; documentId?: string | null; error?: string; links?: string[]; depth: number }
+
+export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: CrawlerDeps): Promise<void> {
+  const ctx = systemContext(data.projectId, 'crawl.page')
+  const maxAttempts = deps.maxAttempts ?? DEFAULT_MAX_ATTEMPTS
+  const minDelayMs = deps.minDelayMs ?? DEFAULT_MIN_DELAY_MS
+
+  // 1. Re-check client and job, claim the URL.
+  const claim = await withProjectTx(ctx, async (db) => {
+    const client = await getOwnClient(db)
+    const job = await getCrawlJob(db, data.crawlJobId, { forUpdate: true })
+    if (!job) return null
+    if (!client || client.status !== 'active') {
+      await stopForClient(db, job, client)
+      return null
+    }
+    if (job.state !== 'running') return null // paused: URL stays pending; cancelled: already skipped
+    const url = await getFrontierUrl(db, job.id, data.urlId)
+    if (!url || url.status !== 'pending') return null // already handled (duplicate delivery)
+    const doc = await findWebsiteDocument(db, url.url)
+    await markUrlFetching(db, url.id)
+    return { client, job, url: { ...url, attempts: url.attempts + 1 }, doc }
+  })
+  if (!claim) return
+  const { client, job, url, doc } = claim
+  const userAgent = getCoreEnv().CRAWLER_USER_AGENT
+  const host = new URL(url.url).host
+
+  const outcome = await (async (): Promise<PageOutcome> => {
+    // 2. Politeness: one request per host per delay window, shared by all workers.
+    const delayMs = Math.max(minDelayMs, job.crawlDelayMs)
+    if (delayMs > 0) {
+      const rl = await consumeRateLimit(`crawlhost:${host}`, 1, Math.max(1, Math.ceil(delayMs / 1000)))
+      if (!rl.allowed) return { kind: 'requeue', delaySeconds: rl.retryAfterSeconds, attempts: url.attempts - 1, refund: true }
+    }
+
+    // 3. robots.txt.
+    const rules = robotsFor(job, userAgent)
+    if (!rules.isAllowed(url.url)) return { kind: 'finish', status: 'blocked', error: 'disallowed by robots.txt', depth: url.depth }
+
+    // 4. Incremental: sitemap says unchanged since our last fetch → no request at all.
+    const incremental = job.kind === 'incremental' || job.kind === 'scheduled'
+    if (incremental && doc && url.sitemapLastmod && doc.lastFetchedAt && url.sitemapLastmod <= doc.lastFetchedAt && doc.status !== 'tombstoned') {
+      return { kind: 'finish', status: 'unchanged', documentId: doc.id, error: undefined, depth: url.depth }
+    }
+
+    // 5. Fetch.
+    const fetcher = fetcherFor(client, deps)
+    try {
+      const res = await fetcher.fetch(url.url, {
+        accept: HTML_TYPES,
+        conditional: incremental && doc && doc.status !== 'tombstoned' ? { etag: doc.etag, lastModified: doc.lastModified } : {},
+      })
+      if (res.status === 304) return { kind: 'finish', status: 'unchanged', httpStatus: 304, documentId: doc?.id ?? null, depth: url.depth }
+      if (res.status === 404 || res.status === 410) return { kind: 'finish', status: 'gone', httpStatus: res.status, documentId: doc?.id ?? null, depth: url.depth }
+
+      const page = extractPage(res.body.toString('utf8'), res.url, { xRobotsTag: res.xRobotsTag, botToken: productToken(userAgent) })
+      const links = page.nofollow ? [] : page.links
+      if (page.noindex) return { kind: 'finish', status: 'skipped', httpStatus: res.status, finalUrl: res.url, documentId: doc?.id ?? null, error: 'noindex', links, depth: url.depth }
+      if (page.text.length < MIN_TEXT_CHARS) return { kind: 'finish', status: 'skipped', httpStatus: res.status, finalUrl: res.url, error: 'no readable content', links, depth: url.depth }
+
+      // The document key: an in-scope canonical URL, else the URL we ended up at.
+      const scope = scopeOf(client)
+      const finalUrl = normalizeCrawlUrl(res.url) ?? url.url
+      const key = page.canonical && inHostScope(new URL(page.canonical).hostname, scope) ? page.canonical : finalUrl
+
+      const documentId = await withProjectTx(ctx, async (db) => {
+        const sourceId = await ensureWebsiteSource(db, job.projectId)
+        const saved = await upsertWebsiteDocument(db, {
+          sourceId,
+          normalizedUrl: key,
+          sourceUrl: key,
+          title: page.title,
+          language: page.language,
+          body: page.text,
+          metadata: { ...page.meta, fetchedUrl: res.url },
+          contentHash: sha256(`${page.title ?? ''}\n${page.text}`),
+          etag: res.etag,
+          lastModified: res.lastModified,
+          crawlJobId: job.id,
+        })
+        return { id: saved.id, changed: saved.changed }
+      })
+      return {
+        kind: 'finish',
+        status: documentId.changed ? 'done' : 'unchanged',
+        httpStatus: res.status,
+        finalUrl: res.url,
+        documentId: documentId.id,
+        links,
+        depth: url.depth,
+      }
+    } catch (err) {
+      if (err instanceof FetchBlockedError) return { kind: 'finish', status: 'skipped', error: err.reason, depth: url.depth }
+      if (err instanceof FetchFailedError && err.retryable && url.attempts < maxAttempts) {
+        return { kind: 'requeue', delaySeconds: backoffSeconds(url.attempts), attempts: url.attempts, refund: false, error: err.reason }
+      }
+      const reason = err instanceof FetchFailedError ? err.reason : 'unexpected error'
+      if (!(err instanceof FetchFailedError)) log.error('crawl page error', { projectId: job.projectId, crawlJobId: job.id, urlId: url.id, err })
+      return { kind: 'finish', status: 'failed', error: reason, documentId: doc?.id ?? null, depth: url.depth }
+    } finally {
+      await fetcher.close()
+    }
+  })()
+
+  // 6. Record the outcome, grow the frontier, maybe finish the job, all under the job lock.
+  const missThreshold = client.indexingConfig.missThreshold ?? deps.missThreshold ?? DEFAULT_MISS_THRESHOLD
+  const toEnqueue = await withProjectTx(ctx, async (db) => {
+    const locked = await getCrawlJob(db, job.id, { forUpdate: true })
+    if (!locked) return null
+
+    if (outcome.kind === 'requeue') {
+      await setUrlPending(db, url.id, { refundAttempt: outcome.refund, error: outcome.error ?? null })
+      return locked.state === 'running' ? [{ id: url.id, attempts: outcome.attempts, delaySeconds: outcome.delaySeconds }] : []
+    }
+
+    if (outcome.status === 'gone' && outcome.documentId) await recordMiss(db, outcome.documentId, missThreshold, job.id)
+    if (outcome.status === 'skipped' && outcome.error === 'noindex' && outcome.documentId) await recordMiss(db, outcome.documentId, missThreshold, job.id)
+    if (outcome.status === 'unchanged' && outcome.documentId) await markDocumentSeen(db, outcome.documentId, job.id, { fetched: outcome.httpStatus === 304 })
+    // A transient failure is not evidence the page is gone: keep it as seen.
+    if (outcome.status === 'failed' && outcome.documentId) await markDocumentSeen(db, outcome.documentId, job.id, { fetched: false })
+
+    await finishUrl(db, job.id, url.id, {
+      status: outcome.status,
+      httpStatus: outcome.httpStatus,
+      finalUrl: outcome.finalUrl,
+      documentId: outcome.status === 'gone' ? null : (outcome.documentId ?? null),
+      error: outcome.error,
+    })
+
+    let added: string[] = []
+    if (locked.state === 'running' && outcome.links?.length && outcome.depth < locked.maxDepth) {
+      const rules = robotsFor(locked, userAgent)
+      const scope = scopeOf(client)
+      const candidates = outcome.links
+        .filter((l) => inHostScope(new URL(l).hostname, scope) && !looksLikeNonHtml(l) && rules.isAllowed(l))
+        .map((l) => ({ url: l, depth: outcome.depth + 1, discoveredFrom: 'link' as const }))
+      added = (await addToFrontier(db, locked, candidates)).added
+    }
+
+    if ((await openUrlCount(db, job.id)) === 0) await completeJob(db, locked, missThreshold)
+    return added.map((id) => ({ id }))
+  })
+  if (toEnqueue?.length) await enqueuePages(deps.queue, job.projectId, job.id, toEnqueue)
+}
+
+/** Every URL is settled: mark the job complete and, for a full view of the site, miss pages it no longer has. */
+async function completeJob(db: ProjectDb, job: CrawlJob, missThreshold: number): Promise<void> {
+  const done = await transitionJob(db, job.projectId, job.id, ['running'], 'completed', { finished: true })
+  if (!done) return
+  if (!done.frontierTruncated) {
+    const { tombstoned, deleted } = await missUnseenWebsiteDocuments(db, job.id, missThreshold)
+    if (tombstoned || deleted) log.info('crawl removed pages', { projectId: job.projectId, crawlJobId: job.id, tombstoned, deleted })
+  }
+}

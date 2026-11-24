@@ -22,7 +22,8 @@ export const indexingConfigSchema = z
     maxDepth: z.number().int().min(0).max(50).optional(),
     /** Consecutive misses (404/410/gone) before a tombstoned page's chunks are removed. */
     missThreshold: z.number().int().min(1).max(10).optional(),
-    recrawlCron: z.string().max(100).optional(),
+    /** Scheduled incremental recrawl every N hours (default 168 = weekly); 0 turns it off. */
+    recrawlIntervalHours: z.number().int().min(0).max(8760).optional(),
     textSearchConfig: z.enum(['simple', 'english', 'french', 'german', 'spanish', 'italian', 'portuguese', 'dutch']).optional(),
   })
   .strict()
