@@ -23,6 +23,8 @@ export type Client = {
   quotaSoftPct: number
   storeAnswers: boolean
   hasOwnAiKey: boolean
+  activeEmbeddingSpace: number
+  reembedTargetSpace: number | null
   deletedAt: string | null
   hardDeleteAfter: string | null
   createdAt: string
@@ -47,6 +49,8 @@ type ClientRow = {
   quota_soft_pct: number
   store_answers: boolean
   has_own_ai_key: boolean
+  active_embedding_space: number
+  reembed_target_space: number | null
   deleted_at: Date | null
   hard_delete_after: Date | null
   created_at: Date
@@ -56,7 +60,7 @@ type ClientRow = {
 // Never select byo_ai_key_enc: encrypted secrets are read only by the code that uses them.
 const COLUMNS = `project_id, name, contact_name, contact_email, website_url, website_host, include_subdomains, status,
   allowed_origins, ai_config, indexing_config, retrieval_config, quota_monthly_requests, quota_monthly_tokens::text,
-  quota_soft_pct, store_answers, (byo_ai_key_enc IS NOT NULL) AS has_own_ai_key, deleted_at, hard_delete_after,
+  quota_soft_pct, store_answers, (byo_ai_key_enc IS NOT NULL) AS has_own_ai_key, active_embedding_space, reembed_target_space, deleted_at, hard_delete_after,
   created_at, updated_at`
 
 function toClient(r: ClientRow): Client {
@@ -78,6 +82,8 @@ function toClient(r: ClientRow): Client {
     quotaSoftPct: r.quota_soft_pct,
     storeAnswers: r.store_answers,
     hasOwnAiKey: r.has_own_ai_key,
+    activeEmbeddingSpace: r.active_embedding_space,
+    reembedTargetSpace: r.reembed_target_space,
     deletedAt: r.deleted_at?.toISOString() ?? null,
     hardDeleteAfter: r.hard_delete_after?.toISOString() ?? null,
     createdAt: r.created_at.toISOString(),
@@ -248,14 +254,29 @@ export const PROJECT_TABLES_DELETE_ORDER = [
   'rag_cms_sync_runs',
   'rag_crawl_urls',
   'rag_crawl_jobs',
+  'rag_document_chunks',
   'rag_documents',
   'rag_content_sources',
+  'rag_usage_events',
   'rag_credentials',
   'rag_clients',
 ] as const
 
+/** Vector tables of every registered embedding space (names validated against a strict pattern). */
+export async function vectorTables(db: PlatformDb): Promise<string[]> {
+  const { rows } = await db.query<{ table_name: string }>(`SELECT table_name FROM rag_embedding_spaces ORDER BY id`)
+  return rows.map((r) => {
+    if (!/^rag_chunk_vectors_s[0-9]{1,3}$/.test(r.table_name)) throw new Error('invalid embedding space table')
+    return r.table_name
+  })
+}
+
 export async function hardDeleteClientData(db: PlatformDb, projectId: string): Promise<Record<string, number>> {
   const deleted: Record<string, number> = {}
+  for (const table of await vectorTables(db)) {
+    const r = await db.query(`DELETE FROM ${table} WHERE project_id = $1`, [projectId])
+    deleted[table] = r.rowCount ?? 0
+  }
   for (const table of PROJECT_TABLES_DELETE_ORDER) {
     const r = await db.query(`DELETE FROM ${table} WHERE project_id = $1`, [projectId])
     deleted[table] = r.rowCount ?? 0
