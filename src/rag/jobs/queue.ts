@@ -6,6 +6,8 @@
 export type JobPayloads = {
   'crawl.plan': { projectId: string; crawlJobId: string }
   'crawl.page': { projectId: string; crawlJobId: string; urlId: string }
+  'cms.sync-record': { projectId: string; sourceId: string; collection: string; recordId: string }
+  'cms.sync-page': { projectId: string; runId: string; collection: string; page: number; attempt: number }
 }
 
 export type JobName = keyof JobPayloads

@@ -18,6 +18,7 @@ import {
   type CrawlJob,
   type NewFrontierUrl,
 } from '../db/repositories/crawl'
+import { supersedeIfCmsOwned } from '../db/repositories/cms'
 import { findWebsiteDocument, markDocumentSeen, missUnseenWebsiteDocuments, recordMiss, upsertWebsiteDocument } from '../db/repositories/documents'
 import { withProjectTx, type ProjectDb } from '../db/tx'
 import { consumeRateLimit } from '../http/rateLimit'
@@ -290,6 +291,8 @@ export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: Cra
           lastModified: res.lastModified,
           crawlJobId: job.id,
         })
+        // The CMS copy of the same page wins (section 7); the crawled copy is kept but out of search.
+        await supersedeIfCmsOwned(db, saved.id, key)
         return { id: saved.id, changed: saved.changed }
       })
       return {

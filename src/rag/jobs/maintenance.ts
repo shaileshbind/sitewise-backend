@@ -1,6 +1,8 @@
 import { purgeDeletedClients } from '../clients/service'
+import { enqueueRunPages } from '../cms/worker'
 import { startCrawl } from '../crawler/service'
 import { enqueuePages } from '../crawler/worker'
+import { claimRunDispatches, claimSyncRequests, insertCmsRun, pruneWebhookNonces } from '../db/repositories/cms'
 import { claimDispatches, pendingUrlIds, recoverStuckUrls, requestDispatch } from '../db/repositories/crawl'
 import { withPlatformTx } from '../db/tx'
 import { pruneRateLimits } from '../http/rateLimit'
@@ -28,7 +30,36 @@ export async function dispatchPending(queue: JobQueue, batch = 20): Promise<numb
         await enqueuePages(queue, job.projectId, job.id, ids.map((id) => ({ id })))
       }
     }
-    return claimed.length
+    // CMS: queued sync runs start their first page per collection; webhook requests become record syncs.
+    const runs = await claimRunDispatches(db, batch)
+    for (const run of runs) await enqueueRunPages(queue, run)
+    const requests = await claimSyncRequests(db, 200)
+    if (requests.length) {
+      await queue.sendMany(
+        'cms.sync-record',
+        requests.map((r) => ({ data: r, opts: { singletonKey: `cmsrec:${r.sourceId}:${r.collection}:${r.recordId}:${Date.now()}`, groupId: r.projectId } })),
+      )
+    }
+    return claimed.length + runs.length + requests.length
+  })
+}
+
+/** Every 6 h: a reconciliation run per enabled CMS source, repairing drift that webhooks missed. */
+export async function scheduleCmsReconciles(minHours = 6): Promise<number> {
+  return withPlatformTx(systemAdmin('cms-reconcile'), async (db) => {
+    const { rows } = await db.query<{ id: string; project_id: string; config: { collections?: { slug: string }[] } }>(
+      `SELECT s.id::text, s.project_id, s.config FROM rag_content_sources s JOIN rag_clients c ON c.project_id = s.project_id
+       WHERE s.kind = 'payload_remote' AND s.enabled AND s.token_enc IS NOT NULL AND c.status = 'active'
+         AND NOT EXISTS (SELECT 1 FROM rag_cms_sync_runs r WHERE r.source_id = s.id AND r.state IN ('queued', 'running'))
+         AND coalesce((SELECT max(r.created_at) FROM rag_cms_sync_runs r WHERE r.source_id = s.id), '-infinity') < now() - make_interval(hours => $1)
+       LIMIT 50`,
+      [minHours],
+    )
+    for (const s of rows) {
+      const collections = (s.config.collections ?? []).map((c) => c.slug)
+      if (collections.length) await insertCmsRun(db, { projectId: s.project_id, sourceId: s.id, kind: 'reconcile', collections, createdBy: 'system:cms-reconcile' })
+    }
+    return rows.length
   })
 }
 
@@ -73,5 +104,6 @@ export async function runHardDeletes(): Promise<number> {
 }
 
 export async function runPrune(): Promise<number> {
-  return pruneRateLimits()
+  const nonces = await withPlatformTx(systemAdmin('prune'), (db) => pruneWebhookNonces(db, 3600))
+  return (await pruneRateLimits()) + nonces
 }

@@ -1,7 +1,8 @@
 import { getCoreEnv } from '../rag/config/env'
+import { handleCmsSyncPage, handleCmsSyncRecord } from '../rag/cms/worker'
 import { handleCrawlPage, handleCrawlPlan, type CrawlerDeps } from '../rag/crawler/worker'
 import { getPool } from '../rag/db/pool'
-import { dispatchPending, recoverStuckWork, runHardDeletes, runPrune, scheduleRecrawls } from '../rag/jobs/maintenance'
+import { dispatchPending, recoverStuckWork, runHardDeletes, runPrune, scheduleCmsReconciles, scheduleRecrawls } from '../rag/jobs/maintenance'
 import { createBoss, pgBossQueue } from '../rag/jobs/pgBossQueue'
 import type { JobPayloads } from '../rag/jobs/queue'
 import { log } from '../rag/logging/logger'
@@ -10,7 +11,8 @@ import { checkReadiness } from '../rag/ops/readiness'
 /**
  * Background worker: `npm run worker`. Runs separately from the web server (long crawls, no request time limits).
  *
- * - crawl.plan / crawl.page from pg-boss, with per-project fairness (groupConcurrency) and a global cap.
+ * - crawl.plan / crawl.page and cms.sync-record / cms.sync-page from pg-boss, with per-project fairness
+ *   (groupConcurrency) and a global cap.
  * - A dispatcher loop that turns database requests (transactional outbox) into queued work.
  * - Scheduled maintenance: hard deletes, scheduled recrawls, stuck-task recovery, rate-limit pruning.
  */
@@ -43,11 +45,19 @@ async function main(): Promise<void> {
     },
   )
 
+  await boss.work<JobPayloads['cms.sync-record']>('cms.sync-record', { batchSize: 1, localConcurrency: 4, groupConcurrency: PER_PROJECT_CONCURRENCY }, async ([job]) => {
+    if (job) await handleCmsSyncRecord(job.data, deps)
+  })
+  await boss.work<JobPayloads['cms.sync-page']>('cms.sync-page', { batchSize: 1, localConcurrency: 2, groupConcurrency: 1 }, async ([job]) => {
+    if (job) await handleCmsSyncPage(job.data, deps)
+  })
+
   const maintenance: [string, string, () => Promise<number>][] = [
     ['maint.hard-delete', '*/15 * * * *', runHardDeletes],
     ['maint.schedule-recrawls', '*/15 * * * *', scheduleRecrawls],
     ['maint.recover', '*/5 * * * *', () => recoverStuckWork()],
     ['maint.prune', '7 * * * *', runPrune],
+    ['maint.cms-reconcile', '20 * * * *', () => scheduleCmsReconciles()],
   ]
   for (const [name, cron, fn] of maintenance) {
     await boss.schedule(name, cron, {}, { singletonKey: name })
