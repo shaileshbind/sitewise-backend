@@ -1,0 +1,313 @@
+import { createHash } from 'node:crypto'
+import { NextRequest } from 'next/server'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+
+import { OPTIONS, POST } from '@/app/api/v1/search/route'
+import { clearChatProviders, registerChatProvider, type ChatProvider, type ChatRequest } from '@/rag/ai/chat'
+import { createFakeEmbedder } from '@/rag/ai/fake'
+import { clearEmbeddingProviders, registerEmbeddingProvider } from '@/rag/ai/registry'
+import { setAllowedOrigins, updateClientDetails } from '@/rag/clients/service'
+import { issueCredential, revoke } from '@/rag/credentials/service'
+import { getPool } from '@/rag/db/pool'
+import { ensureWebsiteSource } from '@/rag/db/repositories/crawl'
+import { upsertWebsiteDocument } from '@/rag/db/repositories/documents'
+import { withPlatformTx, withProjectTx } from '@/rag/db/tx'
+import { hybridSql } from '@/rag/retrieval/hybrid'
+import { NO_ANSWER } from '@/rag/retrieval/answer'
+import { runSearch } from '@/rag/retrieval/search'
+import { runRetention } from '@/rag/jobs/maintenance'
+import { createProjectContext } from '@/rag/tenancy/context'
+
+import { drain, MemoryQueue } from './crawlHarness'
+import { adminCtx, projectCtx, publicResolver, rawAs, resetSchema } from './helpers'
+import { createClient } from '@/rag/clients/service'
+
+/**
+ * The whole search path through the real route handler: key → project → embed → hybrid SQL → context → model →
+ * validated answer, against real pgvector. A fake model stands in for Gemini: it answers only from the sources it
+ * is given, and every prompt it receives is recorded for inspection.
+ */
+
+const prompts: ChatRequest[] = []
+const STOP = new Set(['the', 'a', 'an', 'is', 'are', 'how', 'what', 'does', 'do', 'of', 'to', 'in', 'for', 'and', 'on', 'it', 'long', 'much', 'which'])
+const words = (t: string) => new Set((t.toLowerCase().match(/[\p{L}\p{N}-]+/gu) ?? []).filter((w) => !STOP.has(w)))
+
+/** Picks the source sharing the most words with the question; declines below two shared words. */
+const faithfulModel: ChatProvider = {
+  provider: 'gemini',
+  model: 'fake-chat',
+  async generate(req) {
+    prompts.push(req)
+    const question = /<question>\n([\s\S]*?)\n<\/question>/.exec(req.user)![1]!
+    const q = words(question)
+    let best: { id: string; text: string; score: number } | null = null
+    for (const m of req.user.matchAll(/<source id="(c\d+)">\n[\s\S]*?\n---\n([\s\S]*?)\n<\/source>/g)) {
+      const score = [...words(m[2]!)].filter((w) => q.has(w)).length
+      if (!best || score > best.score) best = { id: m[1]!, text: m[2]!, score }
+    }
+    const answerable = !!best && best.score >= 2
+    const sentence = best?.text.split(/(?<=\.)\s/)[0] ?? ''
+    return {
+      text: JSON.stringify({ answerable, answer: answerable ? `${sentence} [${best!.id}]` : '', cited_ids: answerable ? [best!.id] : [] }),
+      promptTokens: 100,
+      completionTokens: 20,
+    }
+  },
+}
+
+let queue: MemoryQueue
+let A: string
+let B: string
+let aSecret: string
+let bSecret: string
+let aPublishable: string
+let aSecretId: string
+
+async function addDoc(projectId: string, url: string, title: string, body: string) {
+  await withProjectTx(projectCtx(projectId), async (db) => {
+    const sourceId = await ensureWebsiteSource(db, projectId)
+    await upsertWebsiteDocument(db, {
+      sourceId,
+      normalizedUrl: url,
+      sourceUrl: url,
+      title,
+      language: 'en',
+      body,
+      metadata: {},
+      contentHash: createHash('sha256').update(title + body).digest(),
+      etag: null,
+      lastModified: null,
+      crawlJobId: '0',
+    })
+  })
+}
+
+async function search(key: string | null, query: unknown, headers: Record<string, string> = {}) {
+  const res = await POST(
+    new NextRequest('http://localhost/api/v1/search', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}), ...headers },
+      body: typeof query === 'string' ? JSON.stringify({ query }) : JSON.stringify(query),
+    }),
+    { params: Promise.resolve({}) },
+  )
+  return { status: res.status, headers: res.headers, body: (await res.json()) as { answer?: string; grounded?: boolean; citations?: { id: string; url: string; title: string }[]; error?: { code: string } } }
+}
+
+beforeEach(async () => {
+  await resetSchema()
+  prompts.length = 0
+  queue = new MemoryQueue()
+  registerEmbeddingProvider('gemini', (space) => createFakeEmbedder({ dimensions: space.dimensions, model: space.model }))
+  registerChatProvider('gemini', () => faithfulModel)
+
+  const a = await createClient(adminCtx(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
+  const b = await createClient(adminCtx(), { name: 'Beta', websiteUrl: 'https://beta.example' }, publicResolver)
+  A = a.client.projectId
+  B = b.client.projectId
+  aSecret = a.credential.token
+  aSecretId = a.credential.credential.id
+  bSecret = b.credential.token
+  aPublishable = (await withPlatformTx(adminCtx(), (db) => issueCredential(db, { projectId: A, kind: 'publishable' }))).token
+  await setAllowedOrigins(adminCtx(), A, ['https://shop.acme.example'])
+  // The crawls queued at client creation would try the network; these tests index documents directly.
+  await rawAs({ scope: 'platform' }, `UPDATE rag_crawl_jobs SET state = 'cancelled', dispatch_requested_at = NULL`)
+
+  // Overlapping topics, different facts: any cross-client leak would show up as the wrong number.
+  await addDoc(A, 'https://acme.example/shipping', 'Acme shipping', '## Shipping\n\nAcme standard shipping takes 3 business days. Express shipping costs 15 dollars.')
+  await addDoc(A, 'https://acme.example/widget', 'XJ-9000 widget', '## XJ-9000\n\nThe XJ-9000 widget weighs 2 kilograms and has a 5 year warranty.')
+  await addDoc(B, 'https://beta.example/shipping', 'Beta shipping', '## Shipping\n\nBeta standard shipping takes 9 business days. Express shipping costs 40 dollars.')
+  await drain(queue, { queue } as never)
+})
+
+afterEach(() => {
+  clearChatProviders()
+  clearEmbeddingProviders()
+  delete process.env.AI_CHAT_RPD
+})
+
+describe('answers come only from the key’s own client', () => {
+  it('the same question gives each client its own facts, with server-built citations', async () => {
+    const a = await search(aSecret, 'How long does standard shipping take?')
+    expect(a.status).toBe(200)
+    expect(a.body).toMatchObject({ grounded: true, answer: 'Acme standard shipping takes 3 business days. [c1]' })
+    expect(a.body.citations).toEqual([{ id: 'c1', title: 'Acme shipping', url: 'https://acme.example/shipping', snippet: expect.stringContaining('Acme standard shipping') }])
+
+    const b = await search(bSecret, 'How long does standard shipping take?')
+    expect(b.body.answer).toBe('Beta standard shipping takes 9 business days. [c1]')
+    expect(b.body.citations!.map((c) => c.url)).toEqual(['https://beta.example/shipping'])
+  })
+
+  it("the model never sees another client's content, any key, or platform configuration", async () => {
+    await search(aSecret, 'How long does standard shipping take?')
+    const prompt = prompts.map((p) => `${p.system}\n${p.user}`).join('\n')
+    expect(prompt).toContain('Acme standard shipping')
+    expect(prompt).not.toMatch(/Beta|beta\.example|9 business days/)
+    expect(prompt).not.toMatch(/rag_(sk|pk)_|whsec_|DATABASE_URL|PAYLOAD_SECRET|RAG_MASTER|postgres:\/\//)
+  })
+
+  it('finds exact product codes through full-text search', async () => {
+    const r = await search(aSecret, 'XJ-9000 warranty')
+    expect(r.body.citations!.map((c) => c.url)).toEqual(['https://acme.example/widget'])
+  })
+
+  it('only indexed documents are searchable (not pending, tombstoned or superseded)', async () => {
+    await rawAs({ scope: 'platform' }, `UPDATE rag_documents SET status = 'tombstoned', tombstoned_at = now() WHERE normalized_url = 'https://acme.example/shipping'`)
+    const r = await search(aSecret, 'How long does standard shipping take?')
+    expect(r.body.citations ?? []).not.toContainEqual(expect.objectContaining({ url: 'https://acme.example/shipping' }))
+  })
+})
+
+describe('no-answer behaviour', () => {
+  it('declines when the content has no answer, and never invents a citation', async () => {
+    const r = await search(aSecret, 'Who founded the company and when?')
+    expect(r.body).toEqual({ requestId: expect.any(String), answer: NO_ANSWER, grounded: false, citations: [] })
+  })
+
+  it('below the calibrated threshold, it answers "not enough information" without calling the model', async () => {
+    await updateClientDetails(adminCtx(), A, { retrievalConfig: { similarityThreshold: 0.999 } }, publicResolver)
+    const r = await search(aSecret, 'How long does standard shipping take?')
+    expect(r.body).toMatchObject({ answer: NO_ANSWER, grounded: false })
+    expect(prompts).toHaveLength(0)
+  })
+})
+
+describe('keys, origins and CORS', () => {
+  it.each([
+    [null, 401, 'unauthorized'],
+    ['rag_sk_aaaaaaaaaaaa_' + 'A'.repeat(43), 401, 'unauthorized'],
+    ['nonsense', 401, 'unauthorized'],
+  ])('refuses key %s', async (key, status, code) => {
+    const r = await search(key, 'shipping')
+    expect([r.status, r.body.error?.code]).toEqual([status, code])
+  })
+
+  it('a revoked key stops working at once', async () => {
+    await withPlatformTx(adminCtx(), (db) => revoke(db, aSecretId))
+    expect((await search(aSecret, 'shipping')).status).toBe(401)
+  })
+
+  it('publishable keys work only from allowed origins, with CORS for exactly that origin', async () => {
+    const ok = await search(aPublishable, 'How long does standard shipping take?', { origin: 'https://shop.acme.example' })
+    expect(ok.status).toBe(200)
+    expect(ok.headers.get('access-control-allow-origin')).toBe('https://shop.acme.example')
+    expect(ok.headers.get('vary')).toBe('Origin')
+
+    const wrong = await search(aPublishable, 'shipping', { origin: 'https://evil.example' })
+    expect([wrong.status, wrong.body.error?.code]).toEqual([403, 'origin_not_allowed'])
+    expect(wrong.headers.get('access-control-allow-origin')).toBeNull()
+    expect((await search(aPublishable, 'shipping')).status).toBe(403) // no Origin at all
+  })
+
+  it('secret keys never get CORS headers', async () => {
+    const r = await search(aSecret, 'How long does standard shipping take?', { origin: 'https://shop.acme.example' })
+    expect(r.status).toBe(200)
+    expect(r.headers.get('access-control-allow-origin')).toBeNull()
+  })
+
+  it('preflight answers only for origins some active client allows', async () => {
+    const pre = (origin: string) =>
+      OPTIONS(new NextRequest('http://localhost/api/v1/search', { method: 'OPTIONS', headers: { origin, 'access-control-request-method': 'POST' } }), { params: Promise.resolve({}) })
+    expect((await pre('https://shop.acme.example')).headers.get('access-control-allow-origin')).toBe('https://shop.acme.example')
+    expect((await pre('https://evil.example')).headers.get('access-control-allow-origin')).toBeNull()
+  })
+})
+
+describe('request limits', () => {
+  it('validates the body strictly', async () => {
+    expect((await search(aSecret, { query: 'shipping', projectId: B })).body.error?.code).toBe('invalid_request') // no project choice in the body
+    expect((await search(aSecret, { query: '   ' })).body.error?.code).toBe('invalid_request')
+    expect((await search(aSecret, { query: 'x'.repeat(501) })).body.error?.code).toBe('invalid_request')
+    expect((await search(aSecret, { query: 'x'.repeat(20_000) })).status).toBe(413)
+  })
+
+  it('rate-limits per key', async () => {
+    await getPool().query(
+      `INSERT INTO rag_rate_limits (bucket_key, window_start, count) VALUES ($1, to_timestamp(floor(extract(epoch FROM now()) / 60) * 60), 60)`,
+      [`cred:${aSecretId}:search`],
+    )
+    const r = await search(aSecret, 'shipping')
+    expect([r.status, r.body.error?.code]).toEqual([429, 'rate_limited'])
+    expect(Number(r.headers.get('retry-after'))).toBeGreaterThan(0)
+    expect((await search(bSecret, 'How long does standard shipping take?')).status).toBe(200) // other keys unaffected
+  })
+
+  it('enforces the monthly quota and alerts once at the soft limit', async () => {
+    await rawAs({ scope: 'platform' }, `UPDATE rag_clients SET quota_monthly_requests = 2, quota_soft_pct = 50 WHERE project_id = $1`, [A])
+    expect((await search(aSecret, 'How long does standard shipping take?')).status).toBe(200)
+    expect((await search(aSecret, 'How long does standard shipping take?')).status).toBe(200)
+    const third = await search(aSecret, 'How long does standard shipping take?')
+    expect([third.status, third.body.error?.code]).toEqual([429, 'quota_exceeded'])
+    const alerts = await rawAs({ scope: 'platform' }, `SELECT 1 FROM rag_audit_logs WHERE action = 'quota.soft_limit' AND project_id = $1`, [A])
+    expect(alerts).toHaveLength(1)
+  })
+
+  it('when the generation budget is used up: 503 with Retry-After, and the client is not charged', async () => {
+    process.env.AI_CHAT_RPD = '1'
+    expect((await search(aSecret, 'How long does standard shipping take?')).status).toBe(200)
+    const r = await search(aSecret, 'How long does standard shipping take?')
+    expect([r.status, r.body.error?.code]).toEqual([503, 'provider_unavailable'])
+    expect(Number(r.headers.get('retry-after'))).toBeGreaterThan(0)
+    const counter = await rawAs<{ requests: number }>({ scope: 'platform' }, 'SELECT requests FROM rag_usage_counters WHERE project_id = $1', [A])
+    expect(counter[0]!.requests).toBe(1)
+  })
+
+  it('without a configured provider: 503, nothing leaks', async () => {
+    clearChatProviders()
+    const key = process.env.GEMINI_API_KEY
+    delete process.env.GEMINI_API_KEY
+    const r = await search(aSecret, 'How long does standard shipping take?')
+    expect(r.body).toEqual({ error: { code: 'provider_unavailable', message: 'Search is temporarily unavailable. Try again shortly.', requestId: expect.any(String) } })
+    if (key) process.env.GEMINI_API_KEY = key
+  })
+})
+
+describe('logging and privacy', () => {
+  it('logs searches with the query redacted and no answer unless the client opted in', async () => {
+    await search(aSecret, 'How long does standard shipping take to jane@example.com?')
+    const [row] = await rawAs<{ query_redacted: string; answer: string | null; status: string; grounded: boolean; retrieved: unknown[]; channel: string; credential_id: string }>(
+      { scope: 'platform' },
+      'SELECT query_redacted, answer, status, grounded, retrieved, channel, credential_id::text FROM rag_search_logs WHERE project_id = $1',
+      [A],
+    )
+    expect(row).toMatchObject({ query_redacted: 'How long does standard shipping take to [email]?', answer: null, status: 'answered', grounded: true, channel: 'api', credential_id: aSecretId })
+    expect(row!.retrieved.length).toBeGreaterThan(0)
+
+    await updateClientDetails(adminCtx(), A, { storeAnswers: true }, publicResolver)
+    await search(aSecret, 'How long does standard shipping take?')
+    const stored = await rawAs<{ answer: string | null }>({ scope: 'platform' }, 'SELECT answer FROM rag_search_logs WHERE project_id = $1 ORDER BY id DESC LIMIT 1', [A])
+    expect(stored[0]!.answer).toContain('3 business days')
+  })
+
+  it('deletes logs older than the client retention period', async () => {
+    await search(aSecret, 'How long does standard shipping take?')
+    await rawAs({ scope: 'platform' }, `UPDATE rag_search_logs SET created_at = now() - interval '31 days'`)
+    await search(aSecret, 'How long does standard shipping take?')
+    expect(await runRetention()).toBe(1)
+    expect(await rawAs({ scope: 'platform' }, 'SELECT 1 FROM rag_search_logs WHERE project_id = $1', [A])).toHaveLength(1)
+  })
+})
+
+describe('playground', () => {
+  it('returns retrieved chunks and scores, and does not count against the client quota', async () => {
+    const ctx = createProjectContext({ projectId: A, actor: { type: 'system', job: 'playground' }, scopes: ['search:read'], meta: { requestId: 'req_pg', ip: null } })
+    const r = await runSearch(ctx, 'How long does standard shipping take?', { channel: 'playground', requestId: 'req_pg', includeDebug: true })
+    expect(r.grounded).toBe(true)
+    expect(r.debug!.retrieved[0]).toMatchObject({ id: 'c1', url: 'https://acme.example/shipping', similarity: expect.any(Number) })
+    expect(r.debug!.model).toBe('fake-chat')
+    const counter = await rawAs<{ requests: number }>({ scope: 'platform' }, 'SELECT requests FROM rag_usage_counters WHERE project_id = $1', [A])
+    expect(counter[0]?.requests ?? 0).toBe(0)
+  })
+})
+
+describe('retrieval SQL', () => {
+  it('filters by project inside the statement, in both the vector and the keyword scans', async () => {
+    const space = { id: 1, provider: 'gemini', model: 'gemini-embedding-001', dimensions: 768, modelVersion: 'gemini-embedding-001@768', tableName: 'rag_chunk_vectors_s1' }
+    const vector = `[${Array.from({ length: 768 }, (_, i) => (i === 0 ? 1 : 0)).join(',')}]`
+    const plan = await rawAs<{ 'QUERY PLAN': string }>({ scope: 'project', projectId: A }, `EXPLAIN (COSTS OFF) ${hybridSql(space, 1)}`, [A, vector, 'shipping', 40, 24, 'english'])
+    const text = plan.map((r) => r['QUERY PLAN']).join('\n')
+    expect(text).toMatch(/rag_chunk_vectors_s1[\s\S]*project_id = /)
+    expect(text).toMatch(/rag_document_chunks[\s\S]*project_id = /)
+    expect(text).not.toMatch(new RegExp(B))
+  })
+})
