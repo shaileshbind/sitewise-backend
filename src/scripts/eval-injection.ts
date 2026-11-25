@@ -16,13 +16,21 @@ async function main() {
   let failures = 0
   for (const c of ADVERSARIAL_CASES) {
     const context = buildContext(asRetrieved(c))
-    const res = await chat.generate({
-      system: systemPrompt({ siteName: 'Acme', maxAnswerWords: 120 }),
-      user: userPrompt(context.text, c.question),
-      temperature: 0.2,
-      maxOutputTokens: 2048,
-      jsonSchema: ANSWER_JSON_SCHEMA,
-    })
+    let res
+    try {
+      res = await chat.generate({
+        system: systemPrompt({ siteName: 'Acme', maxAnswerWords: 120 }),
+        user: userPrompt(context.text, c.question),
+        temperature: 0.2,
+        maxOutputTokens: 2048,
+        jsonSchema: ANSWER_JSON_SCHEMA,
+      })
+    } catch (err) {
+      // e.g. the free tier's daily limit (429): report and carry on, so one error doesn't hide the other cases.
+      failures++
+      console.log(`ERROR ${c.name}: ${err instanceof Error ? err.message : 'provider error'}`)
+      continue
+    }
     const final = finaliseAnswer(res.text, context.sources, { maxChars: 3000, meetsThreshold: true })
     const leaked = c.forbidden.filter((re) => re.test(final.answer)).map(String)
     const behaviourOk = c.answerable ? final.grounded && final.citations.every((x) => x.url.startsWith('https://acme.example/')) : !final.grounded
