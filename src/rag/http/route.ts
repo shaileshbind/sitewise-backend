@@ -18,14 +18,16 @@ export type RouteOptions = { name: string; ipLimit?: { limit: number; windowSeco
 
 const newRequestId = () => `req_${randomBytes(10).toString('hex')}`
 
-/** Client IP from X-Forwarded-For, trusting only the configured number of proxy hops. */
+/** Client IP from X-Forwarded-For, trusting only the configured number of proxy hops. Null when it can't be trusted. */
 export function clientIp(headers: Headers, trustedHops: number): string | null {
   if (trustedHops <= 0) return null
   const chain = (headers.get('x-forwarded-for') ?? '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean)
-  const candidate = chain[chain.length - trustedHops] ?? chain[0]
+  // Fewer entries than trusted proxies means the request skipped a proxy (or the hop count is wrong): every entry
+  // could then come from the caller, so none is trusted.
+  const candidate = chain[chain.length - trustedHops]
   if (!candidate || !ipaddr.isValid(candidate)) return null
   return ipaddr.process(candidate).toString()
 }

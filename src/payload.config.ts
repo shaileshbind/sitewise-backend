@@ -31,5 +31,7 @@ export default buildConfig({
   graphQL: { disable: true },
   // The dashboard talks to this server from its own server (BFF), never from a browser: no CORS origins needed.
   cors: [],
+  // Payload's own admin panel uses a cookie: only accept it from this server's origin (CSRF).
+  ...(env.PUBLIC_SERVER_URL ? { serverURL: env.PUBLIC_SERVER_URL, csrf: [env.PUBLIC_SERVER_URL] } : {}),
   telemetry: false,
 })

@@ -6,7 +6,8 @@ import { appendAudit } from '../db/repositories/audit'
 import { enqueueSyncRequest, findSourceForWebhook, recordNonce } from '../db/repositories/cms'
 import { withAuthTx, withProjectTx } from '../db/tx'
 import { ApiError } from '../http/errors'
-import { consumeRateLimit } from '../http/rateLimit'
+import { auditAllowed, consumeRateLimit } from '../http/rateLimit'
+import { log } from '../logging/logger'
 import { createProjectContext, type RequestMeta } from '../tenancy/context'
 import { cmsConfigSchema } from './config'
 import { verifyWebhook } from './webhookSignature'
@@ -51,6 +52,10 @@ export async function acceptWebhook(
   })
   const check = verifyWebhook(secret, headers, rawBody)
   if (!check.ok) {
+    if (!(await auditAllowed(`webhook:${source.id}:rejected`))) {
+      log.warn('cms.webhook_rejected (audit rows throttled)', { sourceId: source.id, projectId: source.projectId, reason: check.reason })
+      throw refuse()
+    }
     await withAuthTx((db) =>
       appendAudit(db, { actorType: 'anonymous', actorId: null }, meta, {
         action: 'cms.webhook_rejected',

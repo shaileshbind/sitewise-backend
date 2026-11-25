@@ -4,6 +4,8 @@ import { appendAudit } from '../db/repositories/audit'
 import { findCredentialForAuth, touchLastUsed } from '../db/repositories/credentials'
 import { withAuthTx, withProjectTx } from '../db/tx'
 import { parseToken } from '../credentials/token'
+import { auditAllowed } from '../http/rateLimit'
+import { log } from '../logging/logger'
 import { createProjectContext, type ProjectContext, type RequestMeta } from './context'
 
 /**
@@ -54,6 +56,10 @@ export async function resolveCredential(req: AuthRequest): Promise<AuthResult> {
 
   const fail = async (reason: AuthFailure): Promise<AuthResult> => {
     // A real credential was used and refused: record it against its project. The token itself is never stored.
+    if (!(await auditAllowed(`cred:${found.id}:failed`))) {
+      log.warn('credential.auth_failed (audit rows throttled)', { credentialId: found.id, projectId: found.projectId, reason })
+      return { ok: false, reason }
+    }
     await withAuthTx((db) =>
       appendAudit(db, { actorType: 'anonymous', actorId: null }, req.meta, {
         action: 'credential.auth_failed',

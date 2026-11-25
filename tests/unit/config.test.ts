@@ -77,6 +77,9 @@ describe('client IP', () => {
     expect(clientIp(h('203.0.113.9'), 0)).toBeNull()
     expect(clientIp(h('not-an-ip'), 1)).toBeNull()
     expect(clientIp(h('::ffff:203.0.113.9'), 1)).toBe('203.0.113.9')
+    // A chain shorter than the trusted hops is entirely caller-controlled.
+    expect(clientIp(h('198.51.100.7'), 2)).toBeNull()
+    expect(clientIp(h(''), 1)).toBeNull()
   })
 })
 

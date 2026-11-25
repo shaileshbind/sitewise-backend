@@ -24,6 +24,14 @@ export async function consumeRateLimit(key: string, limit: number, windowSeconds
   }
 }
 
+/**
+ * Audit rows written for unauthenticated requests (a wrong key secret, a bad webhook signature) can never be
+ * deleted, so each credential or source adds at most `limit` of them a minute; the rest only go to the log.
+ */
+export async function auditAllowed(key: string, limit = 10): Promise<boolean> {
+  return (await consumeRateLimit(`audit:${key}`, limit, 60)).allowed
+}
+
 /** Drops finished windows: minute-scale ones after an hour, daily ones (keys ending ":day") after two days. */
 export async function pruneRateLimits(): Promise<number> {
   const r = await getPool().query(

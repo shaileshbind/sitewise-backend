@@ -39,6 +39,8 @@ const coreSchema = z.object({
   RAG_ENCRYPTION_KEY_PREVIOUS: versionedKey.optional(),
   /** How many reverse proxies sit in front of the app; used to read the client IP from X-Forwarded-For. */
   RAG_TRUST_PROXY_HOPS: intFromEnv(1, 0, 5),
+  /** The backend's public origin (e.g. https://rag-api.example.com). When set, Payload accepts its admin cookie only from it. */
+  PUBLIC_SERVER_URL: z.string().url().transform((v) => v.replace(/\/+$/, '')).optional(),
   CRAWLER_USER_AGENT: z.string().min(1).default('RagAiSearchBot/0.1'),
   CRAWLER_MAX_PAGES: intFromEnv(500, 1, 100_000),
   CRAWLER_MAX_DEPTH: intFromEnv(5, 0, 50),

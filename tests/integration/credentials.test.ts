@@ -54,6 +54,12 @@ describe('secret shown once, stored only as a hash', () => {
 })
 
 describe('authentication', () => {
+  it('a flood of wrong secrets for one key adds at most 10 audit rows a minute', async () => {
+    const wrong = a.secret.slice(0, -1) + (a.secret.endsWith('A') ? 'B' : 'A')
+    for (let i = 0; i < 15; i++) expect(await auth(wrong)).toEqual({ ok: false, reason: 'wrong_secret' })
+    expect(await failedAudits(a.projectId)).toHaveLength(10)
+  })
+
   it('accepts a valid key and records last use', async () => {
     const r = await auth(a.secret)
     expect(r.ok).toBe(true)
