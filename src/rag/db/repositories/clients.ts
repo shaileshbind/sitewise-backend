@@ -25,6 +25,7 @@ export type Client = {
   hasOwnAiKey: boolean
   activeEmbeddingSpace: number
   reembedTargetSpace: number | null
+  logRetentionDays: number
   deletedAt: string | null
   hardDeleteAfter: string | null
   createdAt: string
@@ -51,6 +52,7 @@ type ClientRow = {
   has_own_ai_key: boolean
   active_embedding_space: number
   reembed_target_space: number | null
+  log_retention_days: number
   deleted_at: Date | null
   hard_delete_after: Date | null
   created_at: Date
@@ -60,7 +62,7 @@ type ClientRow = {
 // Never select byo_ai_key_enc: encrypted secrets are read only by the code that uses them.
 const COLUMNS = `project_id, name, contact_name, contact_email, website_url, website_host, include_subdomains, status,
   allowed_origins, ai_config, indexing_config, retrieval_config, quota_monthly_requests, quota_monthly_tokens::text,
-  quota_soft_pct, store_answers, (byo_ai_key_enc IS NOT NULL) AS has_own_ai_key, active_embedding_space, reembed_target_space, deleted_at, hard_delete_after,
+  quota_soft_pct, store_answers, (byo_ai_key_enc IS NOT NULL) AS has_own_ai_key, active_embedding_space, reembed_target_space, log_retention_days, deleted_at, hard_delete_after,
   created_at, updated_at`
 
 function toClient(r: ClientRow): Client {
@@ -84,6 +86,7 @@ function toClient(r: ClientRow): Client {
     hasOwnAiKey: r.has_own_ai_key,
     activeEmbeddingSpace: r.active_embedding_space,
     reembedTargetSpace: r.reembed_target_space,
+    logRetentionDays: r.log_retention_days,
     deletedAt: r.deleted_at?.toISOString() ?? null,
     hardDeleteAfter: r.hard_delete_after?.toISOString() ?? null,
     createdAt: r.created_at.toISOString(),
@@ -257,6 +260,8 @@ export const PROJECT_TABLES_DELETE_ORDER = [
   'rag_document_chunks',
   'rag_documents',
   'rag_content_sources',
+  'rag_search_logs',
+  'rag_usage_counters',
   'rag_usage_events',
   'rag_credentials',
   'rag_clients',
