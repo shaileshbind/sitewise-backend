@@ -1,4 +1,4 @@
-import { reserveEmbedBudget } from '../ai/budget'
+import { reserveQueryEmbedBudget } from '../ai/budget'
 import { chatProviderFor, reserveChatBudget, type ChatResult } from '../ai/chat'
 import { EmbeddingError } from '../ai/embeddings'
 import { embeddingProviderFor, ProviderUnavailableError } from '../ai/registry'
@@ -103,7 +103,7 @@ export async function retrieveForQuery(ctx: ProjectContext, client: Client, quer
   if (!space) throw unavailable()
   const embedder = embeddingProviderFor(space)
   const queryTokens = estimateTokens(query)
-  const embedBudget = await reserveEmbedBudget(queryTokens)
+  const embedBudget = await reserveQueryEmbedBudget(ctx.projectId, queryTokens)
   if (!embedBudget.ok) throw unavailable(embedBudget.retryAfterSeconds)
   const queryVector = await embedder.embedQuery(query)
   await withProjectTx(ctx, (db) => recordUsage(db, { kind: 'embed_query', provider: embedder.provider, model: embedder.model, requests: 1, inputTokens: queryTokens }))
@@ -187,7 +187,7 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
     // 7. Generate, then validate citations and sanitise.
     const chatProvider = chatProviderFor(client.aiConfig)
     model = chatProvider.model
-    const chatBudget = await reserveChatBudget()
+    const chatBudget = await reserveChatBudget(ctx.projectId)
     if (!chatBudget.ok) throw unavailable(chatBudget.retryAfterSeconds)
     const maxAnswerTokens = client.aiConfig.maxAnswerTokens ?? 512
     chat = await chatProvider.generate({

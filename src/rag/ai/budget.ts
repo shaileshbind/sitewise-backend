@@ -49,3 +49,21 @@ export async function reserveEmbedBudget(tokens: number, budget: EmbedBudget = e
   if (row.count > budget.tokensPerMinute && row.count !== tokens) return { ok: false, retryAfterSeconds: Math.max(1, row.reset_in), reason: 'tokens per minute' }
   return { ok: true }
 }
+
+/** An optional per-client daily cap from the environment, or `fallback`. */
+export function projectDailyCap(raw: string | undefined, fallback: number): number {
+  return z.coerce.number().int().min(1).max(100_000_000).optional().parse(raw || undefined) ?? Math.max(1, fallback)
+}
+
+/**
+ * Search queries share the embedding budget with indexing. All queries together may use at most half of the daily
+ * requests, and one client at most AI_QUERY_PROJECT_RPD (default a quarter). A flood of searches on one client's
+ * public key then can't stop indexing, or every other client's search, for the rest of the day (ADR-030).
+ */
+export async function reserveQueryEmbedBudget(projectId: string, tokens: number, budget: EmbedBudget = embedBudgetFromEnv(), env: Record<string, string | undefined> = process.env): Promise<BudgetDecision> {
+  const mine = await consumeRateLimit(`project:${projectId}:embed:query:day`, projectDailyCap(env.AI_QUERY_PROJECT_RPD, Math.ceil(budget.requestsPerDay / 4)), 86_400)
+  if (!mine.allowed) return { ok: false, retryAfterSeconds: mine.retryAfterSeconds, reason: 'client query share per day' }
+  const all = await consumeRateLimit('global:embed:query:day', Math.max(1, Math.ceil(budget.requestsPerDay / 2)), 86_400)
+  if (!all.allowed) return { ok: false, retryAfterSeconds: all.retryAfterSeconds, reason: 'query share per day' }
+  return reserveEmbedBudget(tokens, budget)
+}

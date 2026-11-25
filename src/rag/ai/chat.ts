@@ -3,6 +3,7 @@ import { z } from 'zod'
 
 import { getAiEnv, getCoreEnv } from '../config/env'
 import { consumeRateLimit } from '../http/rateLimit'
+import { projectDailyCap } from './budget'
 import { EmbeddingError } from './embeddings'
 import { ProviderUnavailableError } from './registry'
 
@@ -136,7 +137,17 @@ export function chatBudgetFromEnv(env: Record<string, string | undefined> = proc
   return { requestsPerMinute: e.AI_CHAT_RPM, requestsPerDay: e.AI_CHAT_RPD }
 }
 
-export async function reserveChatBudget(budget = chatBudgetFromEnv()): Promise<{ ok: true } | { ok: false; retryAfterSeconds: number }> {
+/**
+ * One client may use at most AI_CHAT_PROJECT_RPD answers a day (default half the platform's daily budget), so a
+ * single client, or someone replaying its public publishable key, can't use up every other client's answers.
+ */
+export async function reserveChatBudget(
+  projectId: string,
+  budget = chatBudgetFromEnv(),
+  env: Record<string, string | undefined> = process.env,
+): Promise<{ ok: true } | { ok: false; retryAfterSeconds: number }> {
+  const mine = await consumeRateLimit(`project:${projectId}:chat:day`, projectDailyCap(env.AI_CHAT_PROJECT_RPD, Math.ceil(budget.requestsPerDay / 2)), 86_400)
+  if (!mine.allowed) return { ok: false, retryAfterSeconds: mine.retryAfterSeconds }
   const minute = await consumeRateLimit('global:chat:requests', budget.requestsPerMinute, 60)
   if (!minute.allowed) return { ok: false, retryAfterSeconds: minute.retryAfterSeconds }
   const day = await consumeRateLimit('global:chat:requests:day', budget.requestsPerDay, 86_400)

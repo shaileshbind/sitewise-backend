@@ -252,6 +252,29 @@ describe('request limits', () => {
     expect(counter[0]!.requests).toBe(1)
   })
 
+  it('one client using up its daily share of answers leaves the others theirs', async () => {
+    process.env.AI_CHAT_RPD = '4' // per-client share defaults to half: 2
+    for (let i = 0; i < 2; i++) expect((await search(aSecret, 'How long does standard shipping take?')).status).toBe(200)
+    expect((await search(aSecret, 'How long does standard shipping take?')).body.error?.code).toBe('provider_unavailable')
+    expect((await search(bSecret, 'How long does standard shipping take?')).status).toBe(200)
+  })
+
+  it('search queries can use only part of the embedding budget, per client and in total', async () => {
+    // Queries may use half of the 20 daily embedding requests (10) in total, and 6 per client.
+    Object.assign(process.env, { AI_EMBED_RPD: '20', AI_QUERY_PROJECT_RPD: '6', AI_CHAT_RPM: '100' })
+    try {
+      for (let i = 0; i < 6; i++) expect((await search(aSecret, 'How long does standard shipping take?')).status).toBe(200)
+      expect((await search(aSecret, 'How long does standard shipping take?')).body.error?.code).toBe('provider_unavailable')
+      for (let i = 0; i < 4; i++) expect((await search(bSecret, 'How long does standard shipping take?')).status).toBe(200)
+      // B is within its own share, but all queries together have used their half; the other half is indexing's.
+      expect((await search(bSecret, 'How long does standard shipping take?')).body.error?.code).toBe('provider_unavailable')
+    } finally {
+      delete process.env.AI_EMBED_RPD
+      delete process.env.AI_QUERY_PROJECT_RPD
+      delete process.env.AI_CHAT_RPM
+    }
+  })
+
   it('without a configured provider: 503, nothing leaks', async () => {
     clearChatProviders()
     const key = process.env.GEMINI_API_KEY

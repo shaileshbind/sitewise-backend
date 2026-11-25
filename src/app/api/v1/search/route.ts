@@ -18,6 +18,8 @@ import { resolveCredential } from '@/rag/tenancy/resolveCredential'
 const body = z.object({ query: z.string().max(MAX_QUERY_CHARS * 4) }).strict()
 
 const KEY_LIMITS = { secret: { limit: 60, windowSeconds: 60 }, publishable: { limit: 20, windowSeconds: 60 } } as const
+// A publishable key is public, so it also gets a daily ceiling well below what its per-minute limit would allow.
+const KEY_DAILY_LIMITS = { secret: 20_000, publishable: 2_000 } as const
 
 export const OPTIONS = route({ name: 'search.preflight', ipLimit: { limit: 120, windowSeconds: 60 } }, async ({ req }) => {
   const origin = req.headers.get('origin')
@@ -40,6 +42,8 @@ export const POST = route({ name: 'search', ipLimit: { limit: 60, windowSeconds:
     const limit = KEY_LIMITS[actor.kind]
     const rl = await consumeRateLimit(`cred:${actor.credentialId}:search`, limit.limit, limit.windowSeconds)
     if (!rl.allowed) throw new ApiError('rate_limited', 'Too many requests', undefined, { 'retry-after': String(rl.retryAfterSeconds) })
+    const daily = await consumeRateLimit(`cred:${actor.credentialId}:search:day`, KEY_DAILY_LIMITS[actor.kind], 86_400)
+    if (!daily.allowed) throw new ApiError('rate_limited', 'Daily limit for this key reached', undefined, { 'retry-after': String(daily.retryAfterSeconds) })
     const { query } = await readJson(req, body, 16 * 1024)
     const result = await runSearch(auth.ctx, query, { channel: 'api', requestId, credentialId: actor.credentialId })
     return jsonResponse({ requestId, answer: result.answer, grounded: result.grounded, citations: result.citations }, { requestId, headers: cors })
