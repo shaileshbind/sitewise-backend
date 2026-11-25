@@ -22,7 +22,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:unit": "vitest run --project unit",
-    "test:int": "vitest run --project integration"
+    "test:int": "vitest run --project integration",
+    "test:load": "cross-env RAG_LOAD_TEST=1 vitest run --project load"
   },
   "dependencies": {
     "@google/genai": "3.6.1",
