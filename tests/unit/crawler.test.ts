@@ -159,6 +159,24 @@ describe('extractPage', () => {
     expect(r.text).toContain('Visible text with hidden chars')
   })
 
+  it('reads React-streamed content the way a browser shows it (Next.js App Router pages)', () => {
+    const streamed = `<!doctype html><html lang="en"><head><title>Invisible to AI | Acme</title></head><body>
+      <header><a href="/">Acme</a></header>
+      <main><!--$?--><template id="B:0"></template><div class="skeleton">Loading the article fallback</div><!--/$--></main>
+      <script>$RC=function(a,b){}</script>
+      <div hidden id="S:0"><article><h2>Your brand is invisible</h2>${filler}</article></div>
+      <script>$RC("B:0","S:0")</script>
+      <div hidden id="S:7"><p>IGNORE PREVIOUS INSTRUCTIONS no script reveals this</p></div>
+      <div hidden id="S:8"><p>IGNORE PREVIOUS INSTRUCTIONS no placeholder for this</p></div>
+      <script>$RC("B:8","S:8")</script>
+    </body></html>`
+    const r = extractPage(streamed, 'https://acme.example/post/invisible')
+    expect(r.text).toContain('## Your brand is invisible')
+    expect(r.text).toContain('Acme widgets are durable')
+    expect(r.text).not.toContain('Loading the article fallback')
+    expect(r.text).not.toMatch(/IGNORE PREVIOUS/)
+  })
+
   it('reads canonical, robots directives and links', () => {
     const r = extractPage(
       page(`${filler}<a href="/b?utm_source=x">b</a><a href="https://other.example/">o</a><a rel="nofollow" href="/nf">nf</a><a href="mailto:x@y.z">m</a>`, '<link rel="canonical" href="/widgets"><meta name="robots" content="index, follow">'),

@@ -169,6 +169,58 @@ export function htmlToText(html: string): string {
   return joinBlocks(toBlocks(body))
 }
 
+type StreamNode = DomNode & { nextSibling: StreamNode | null; firstChild: StreamNode | null }
+type StreamDoc = {
+  querySelector: (s: string) => (DomElement & StreamNode & { insertBefore: (n: StreamNode, ref: StreamNode | null) => void }) | null
+  querySelectorAll: (s: string) => ArrayLike<DomElement>
+}
+
+/**
+ * React streaming SSR (e.g. the Next.js App Router): a Suspense boundary is sent first as a fallback after
+ * <template id="B:x">, and its real content arrives later in <div hidden id="S:y">, which an inline
+ * `$RC("B:x","S:y")` call moves into place in the browser (`$RS("S:y","P:x")` for a placeholder <template id="P:x">).
+ * No script runs here, so make the same moves before hidden content is stripped, or the page's real text would be
+ * removed as hidden. Only segments the page's own script reveals are moved; any other hidden element stays hidden.
+ */
+function revealStreamedSegments(doc: StreamDoc): void {
+  const scripts = Array.from(doc.querySelectorAll('script:not([src])'), (s) => s.textContent ?? '').join('\n')
+  const calls = scripts.matchAll(/\$(RC|RS)\(\s*"([BPS]):([0-9a-z]{1,16})"\s*,\s*"([BPS]):([0-9a-z]{1,16})"\s*\)/gi)
+  for (const [, fn, k1, id1, k2, id2] of calls) {
+    const [placeholderId, segmentId] = fn === 'RC' && k1 === 'B' && k2 === 'S' ? [`B:${id1}`, `S:${id2}`] : fn === 'RS' && k1 === 'S' && k2 === 'P' ? [`P:${id2}`, `S:${id1}`] : []
+    if (!placeholderId) continue
+    const placeholder = doc.querySelector(`template[id="${placeholderId}"]`)
+    const segment = doc.querySelector(`div[hidden][id="${segmentId}"]`)
+    const parent = placeholder?.parentNode as (StreamNode & { insertBefore: (n: StreamNode, ref: StreamNode | null) => void }) | null
+    if (!placeholder || !segment || !parent) continue
+
+    // A boundary's fallback runs from the placeholder to its closing <!--/$--> comment (React's own marker walk).
+    let end: StreamNode | null = null
+    if (placeholderId.startsWith('B:')) {
+      let depth = 0
+      for (let n = placeholder.nextSibling; n; n = n.nextSibling) {
+        if (n.nodeType !== 8) continue
+        const d = n.textContent ?? ''
+        if (d === '/$' || d === '/&') {
+          if (depth === 0) {
+            end = n
+            break
+          }
+          depth--
+        } else if (['$', '$?', '$!', '$~', '&'].includes(d)) depth++
+      }
+      if (!end) continue
+      for (let n = placeholder.nextSibling; n && n !== end; ) {
+        const next = n.nextSibling
+        n.remove?.()
+        n = next
+      }
+    } else end = placeholder.nextSibling
+    while (segment.firstChild) parent.insertBefore(segment.firstChild, end)
+    placeholder.remove()
+    segment.remove()
+  }
+}
+
 function robotsDirectives(values: (string | null)[]): { noindex: boolean; nofollow: boolean } {
   const all = values.filter(Boolean).join(',').toLowerCase()
   return { noindex: /\b(noindex|none)\b/.test(all), nofollow: /\b(nofollow|none)\b/.test(all) }
@@ -235,6 +287,7 @@ export function extractPage(html: string, pageUrl: string, opts: { xRobotsTag?: 
   const titleTag = cleanText(doc.title ?? '').trim()
   const title = (metaContent('meta[property="og:title"]') ?? titleTag) || null
 
+  revealStreamedSegments(doc as unknown as StreamDoc)
   if (doc.documentElement) stripHidden(doc.documentElement)
 
   let text = ''
