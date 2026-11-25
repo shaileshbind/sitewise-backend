@@ -6,6 +6,7 @@ import { enqueuePages } from '../crawler/worker'
 import { claimPendingDocuments, listSpaces } from '../db/repositories/chunks'
 import { claimRunDispatches, claimSyncRequests, insertCmsRun, pruneWebhookNonces } from '../db/repositories/cms'
 import { claimDispatches, pendingUrlIds, recoverStuckUrls, requestDispatch } from '../db/repositories/crawl'
+import { pruneSearchLogs } from '../db/repositories/search'
 import { withPlatformTx } from '../db/tx'
 import { pruneRateLimits } from '../http/rateLimit'
 import { log } from '../logging/logger'
@@ -117,6 +118,11 @@ export async function recoverStuckWork(olderThanSeconds = 600): Promise<number> 
 
 export async function runHardDeletes(): Promise<number> {
   return (await purgeDeletedClients(systemAdmin('hard-delete'))).length
+}
+
+/** Daily: search logs older than each client's retention period are deleted (section 11). */
+export async function runRetention(): Promise<number> {
+  return withPlatformTx(systemAdmin('retention'), (db) => pruneSearchLogs(db))
 }
 
 export async function runPrune(): Promise<number> {

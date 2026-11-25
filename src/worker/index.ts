@@ -3,7 +3,7 @@ import { handleCmsSyncPage, handleCmsSyncRecord } from '../rag/cms/worker'
 import { handleCrawlPage, handleCrawlPlan, type CrawlerDeps } from '../rag/crawler/worker'
 import { handleDocIndex, handleReembed } from '../rag/indexing/worker'
 import { getPool } from '../rag/db/pool'
-import { dispatchPending, recoverStuckWork, runHardDeletes, runPrune, scheduleCmsReconciles, scheduleRecrawls } from '../rag/jobs/maintenance'
+import { dispatchPending, recoverStuckWork, runHardDeletes, runPrune, runRetention, scheduleCmsReconciles, scheduleRecrawls } from '../rag/jobs/maintenance'
 import { createBoss, pgBossQueue } from '../rag/jobs/pgBossQueue'
 import type { JobPayloads } from '../rag/jobs/queue'
 import { log } from '../rag/logging/logger'
@@ -67,6 +67,7 @@ async function main(): Promise<void> {
     ['maint.recover', '*/5 * * * *', () => recoverStuckWork()],
     ['maint.prune', '7 * * * *', runPrune],
     ['maint.cms-reconcile', '20 * * * *', () => scheduleCmsReconciles()],
+    ['maint.retention', '40 3 * * *', runRetention],
   ]
   for (const [name, cron, fn] of maintenance) {
     await boss.schedule(name, cron, {}, { singletonKey: name })

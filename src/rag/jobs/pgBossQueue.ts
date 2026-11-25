@@ -13,7 +13,7 @@ import type { JobName, JobQueue, SendOptions } from './queue'
  */
 
 export const DEAD_LETTER_QUEUE = 'rag.dead-letter'
-export const MAINTENANCE_QUEUES = ['maint.hard-delete', 'maint.prune', 'maint.schedule-recrawls', 'maint.recover', 'maint.cms-reconcile'] as const
+export const MAINTENANCE_QUEUES = ['maint.hard-delete', 'maint.prune', 'maint.schedule-recrawls', 'maint.recover', 'maint.cms-reconcile', 'maint.retention'] as const
 
 export const QUEUE_CONFIG: Record<JobName, { policy: 'standard' | 'exclusive'; retryLimit: number; expireInSeconds: number }> = {
   'crawl.plan': { policy: 'exclusive', retryLimit: 3, expireInSeconds: 600 },
