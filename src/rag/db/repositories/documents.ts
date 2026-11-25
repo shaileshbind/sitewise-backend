@@ -167,6 +167,7 @@ export type DocumentSummary = {
   status: DocumentStatus
   language: string | null
   bodyChars: number
+  chunkCount: number
   missCount: number
   lastFetchedAt: string | null
   lastIndexedAt: string | null
@@ -198,12 +199,15 @@ export async function listDocuments(
     status: DocumentStatus
     language: string | null
     body_chars: number
+    chunk_count: number
     miss_count: number
     last_fetched_at: Date | null
     last_indexed_at: Date | null
     updated_at: Date
   }>(
-    `SELECT id::text, source_type, source_url, title, status, language, length(body) AS body_chars, miss_count, last_fetched_at,
+    `SELECT id::text, source_type, source_url, title, status, language, length(body) AS body_chars,
+            (SELECT count(*)::int FROM rag_document_chunks c WHERE c.project_id = rag_documents.project_id AND c.document_id = rag_documents.id) AS chunk_count,
+            miss_count, last_fetched_at,
             last_indexed_at, updated_at
      FROM rag_documents WHERE ${where.join(' AND ')} ORDER BY updated_at DESC, id DESC LIMIT $${values.length - 1} OFFSET $${values.length}`,
     values,
@@ -218,6 +222,7 @@ export async function listDocuments(
       status: r.status,
       language: r.language,
       bodyChars: r.body_chars,
+      chunkCount: r.chunk_count,
       missCount: r.miss_count,
       lastFetchedAt: r.last_fetched_at?.toISOString() ?? null,
       lastIndexedAt: r.last_indexed_at?.toISOString() ?? null,
@@ -237,12 +242,15 @@ export async function getDocument(db: PlatformDb, documentId: string): Promise<(
     language: string | null
     body: string
     metadata: Record<string, unknown>
+    chunk_count: number
     miss_count: number
     last_fetched_at: Date | null
     last_indexed_at: Date | null
     updated_at: Date
   }>(
-    `SELECT id::text, project_id, source_type, source_url, title, status, language, body, metadata, miss_count, last_fetched_at,
+    `SELECT id::text, project_id, source_type, source_url, title, status, language, body, metadata,
+            (SELECT count(*)::int FROM rag_document_chunks c WHERE c.project_id = rag_documents.project_id AND c.document_id = rag_documents.id) AS chunk_count,
+            miss_count, last_fetched_at,
             last_indexed_at, updated_at
      FROM rag_documents WHERE id = $1`,
     [documentId],
@@ -259,6 +267,7 @@ export async function getDocument(db: PlatformDb, documentId: string): Promise<(
     language: r.language,
     body: r.body,
     bodyChars: r.body.length,
+    chunkCount: r.chunk_count,
     metadata: r.metadata,
     missCount: r.miss_count,
     lastFetchedAt: r.last_fetched_at?.toISOString() ?? null,

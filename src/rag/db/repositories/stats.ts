@@ -1,0 +1,105 @@
+import { z } from 'zod'
+
+import { currentPeriod } from './search'
+import type { PlatformDb } from '../tx'
+
+/** Read-only figures for the dashboard (platform scope, admins only). */
+
+const priceEnv = z.object({
+  AI_PRICE_INPUT_PER_1M: z.coerce.number().min(0).max(1000).default(0),
+  AI_PRICE_OUTPUT_PER_1M: z.coerce.number().min(0).max(1000).default(0),
+})
+
+/** USD per million tokens, for the cost estimate. Defaults to 0 (free tier). */
+export function tokenPrices(env: Record<string, string | undefined> = process.env) {
+  const e = priceEnv.parse(Object.fromEntries(Object.entries(env).filter(([k, v]) => k.startsWith('AI_PRICE_') && v)))
+  return { inputPer1M: e.AI_PRICE_INPUT_PER_1M, outputPer1M: e.AI_PRICE_OUTPUT_PER_1M }
+}
+
+export type UsageSummary = {
+  period: string
+  requests: number
+  inputTokens: number
+  outputTokens: number
+  byKind: Record<string, { requests: number; inputTokens: number; outputTokens: number }>
+  estimatedCostUsd: number
+}
+
+async function usage(db: PlatformDb, projectId: string | null): Promise<UsageSummary> {
+  const period = currentPeriod()
+  const { rows } = await db.query<{ kind: string; requests: string; input_tokens: string; output_tokens: string }>(
+    `SELECT kind, sum(requests)::text AS requests, sum(input_tokens)::text AS input_tokens, sum(output_tokens)::text AS output_tokens
+     FROM rag_usage_events WHERE created_at >= $1::date AND ($2::uuid IS NULL OR project_id = $2) GROUP BY kind`,
+    [period, projectId],
+  )
+  const byKind: UsageSummary['byKind'] = {}
+  let inputTokens = 0
+  let outputTokens = 0
+  let requests = 0
+  for (const r of rows) {
+    byKind[r.kind] = { requests: Number(r.requests), inputTokens: Number(r.input_tokens), outputTokens: Number(r.output_tokens) }
+    inputTokens += Number(r.input_tokens)
+    outputTokens += Number(r.output_tokens)
+    requests += Number(r.requests)
+  }
+  const p = tokenPrices()
+  return { period, requests, inputTokens, outputTokens, byKind, estimatedCostUsd: (inputTokens * p.inputPer1M + outputTokens * p.outputPer1M) / 1_000_000 }
+}
+
+export async function platformOverview(db: PlatformDb) {
+  const clients = await db.query<{ status: string; n: number }>(`SELECT status, count(*)::int AS n FROM rag_clients GROUP BY status`)
+  const counts = await db.query<{
+    documents: number
+    indexed: number
+    pending: number
+    failed_documents: number
+    chunks: number
+    active_crawls: number
+    failed_crawls: number
+    failed_cms_runs: number
+    active_credentials: number
+    searches: number
+  }>(`SELECT
+      (SELECT count(*)::int FROM rag_documents) AS documents,
+      (SELECT count(*)::int FROM rag_documents WHERE status = 'indexed') AS indexed,
+      (SELECT count(*)::int FROM rag_documents WHERE status = 'pending') AS pending,
+      (SELECT count(*)::int FROM rag_documents WHERE status = 'failed') AS failed_documents,
+      (SELECT count(*)::int FROM rag_document_chunks) AS chunks,
+      (SELECT count(*)::int FROM rag_crawl_jobs WHERE state IN ('queued', 'running', 'paused')) AS active_crawls,
+      (SELECT count(*)::int FROM rag_crawl_jobs WHERE state = 'failed' AND created_at > now() - interval '30 days') AS failed_crawls,
+      (SELECT count(*)::int FROM rag_cms_sync_runs WHERE state = 'failed' AND created_at > now() - interval '30 days') AS failed_cms_runs,
+      (SELECT count(*)::int FROM rag_credentials WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())
+         AND (overlap_until IS NULL OR overlap_until > now())) AS active_credentials,
+      (SELECT count(*)::int FROM rag_search_logs WHERE created_at >= $1::date) AS searches`, [currentPeriod()])
+  const c = counts.rows[0]!
+  const byStatus: Record<string, number> = { active: 0, inactive: 0, pending_deletion: 0 }
+  for (const r of clients.rows) byStatus[r.status] = r.n
+  return {
+    clients: { ...byStatus, total: clients.rows.reduce((s, r) => s + r.n, 0) },
+    documents: { total: c.documents, indexed: c.indexed, pending: c.pending, failed: c.failed_documents },
+    chunks: c.chunks,
+    activeCrawls: c.active_crawls,
+    failedJobs: { documents: c.failed_documents, crawls: c.failed_crawls, cmsRuns: c.failed_cms_runs },
+    activeCredentials: c.active_credentials,
+    searchesThisMonth: c.searches,
+    usage: await usage(db, null),
+  }
+}
+
+/** One client's usage this month against its quotas. */
+export async function clientUsage(db: PlatformDb, projectId: string) {
+  const counter = await db.query<{ requests: number; tokens: string; soft_alerted_at: Date | null }>(
+    `SELECT requests, tokens::text, soft_alerted_at FROM rag_usage_counters WHERE project_id = $1 AND period = $2`,
+    [projectId, currentPeriod()],
+  )
+  const searches = await db.query<{ status: string; n: number }>(
+    `SELECT status, count(*)::int AS n FROM rag_search_logs WHERE project_id = $1 AND created_at >= $2::date GROUP BY status`,
+    [projectId, currentPeriod()],
+  )
+  const row = counter.rows[0]
+  return {
+    quota: { requests: row?.requests ?? 0, tokens: Number(row?.tokens ?? 0), softAlertedAt: row?.soft_alerted_at?.toISOString() ?? null },
+    searches: Object.fromEntries(searches.rows.map((r) => [r.status, r.n])),
+    usage: await usage(db, projectId),
+  }
+}
