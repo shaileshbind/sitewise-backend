@@ -24,6 +24,18 @@ export async function consumeRateLimit(key: string, limit: number, windowSeconds
   }
 }
 
+/** The current window's count for `key`, without adding to it. */
+export async function peekRateLimit(key: string, windowSeconds: number): Promise<{ count: number; retryAfterSeconds: number }> {
+  const { rows } = await getPool().query<{ count: number | null; reset_in: number }>(
+    `WITH w AS (SELECT to_timestamp(floor(extract(epoch FROM now()) / $2::int) * $2::int) AS start)
+     SELECT (SELECT count FROM rag_rate_limits r WHERE r.bucket_key = $1 AND r.window_start = w.start) AS count,
+            ceil(extract(epoch FROM (w.start + make_interval(secs => $2::int)) - now()))::int AS reset_in
+     FROM w`,
+    [key, windowSeconds],
+  )
+  return { count: rows[0]?.count ?? 0, retryAfterSeconds: Math.max(1, rows[0]?.reset_in ?? 1) }
+}
+
 /**
  * Audit rows written for unauthenticated requests (a wrong key secret, a bad webhook signature) can never be
  * deleted, so each credential or source adds at most `limit` of them a minute; the rest only go to the log.

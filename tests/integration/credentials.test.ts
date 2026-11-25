@@ -5,7 +5,7 @@ import { issueCredential, revoke, rotateCredential } from '@/rag/credentials/ser
 import { getPool } from '@/rag/db/pool'
 import { listCredentials } from '@/rag/db/repositories/credentials'
 import { withPlatformTx } from '@/rag/db/tx'
-import { consumeRateLimit } from '@/rag/http/rateLimit'
+import { consumeRateLimit, peekRateLimit } from '@/rag/http/rateLimit'
 import { resolveCredential, type AuthRequest } from '@/rag/tenancy/resolveCredential'
 
 import { adminCtx, meta, rawAs, resetSchema, seedClient, type SeededClient } from './helpers'
@@ -178,6 +178,17 @@ describe('rotation and revocation', () => {
 })
 
 describe('rate limiting (shared across instances via Postgres)', () => {
+  it('peeking reads the current window without counting', async () => {
+    const key = `peek:${Date.now()}`
+    expect((await peekRateLimit(key, 900)).count).toBe(0)
+    await consumeRateLimit(key, 10, 900)
+    await consumeRateLimit(key, 10, 900)
+    const seen = await peekRateLimit(key, 900)
+    expect(seen.count).toBe(2)
+    expect((await peekRateLimit(key, 900)).count).toBe(2)
+    expect(seen.retryAfterSeconds).toBeLessThanOrEqual(900)
+  })
+
   it('allows up to the limit per window, then refuses with a retry time', async () => {
     const key = `test:${Date.now()}`
     const results = []
