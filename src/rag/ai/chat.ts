@@ -113,7 +113,7 @@ export function chatProviderFor(aiConfig: { provider?: string; chatModel?: strin
     env = null
   }
   const provider = aiConfig.provider ?? env?.AI_PROVIDER ?? 'gemini'
-  const model = aiConfig.chatModel ?? env?.GEMINI_CHAT_MODEL ?? 'gemini-3.8-flash'
+  const model = aiConfig.chatModel ?? env?.GEMINI_CHAT_MODEL ?? 'gemini-3.5-flash'
   const override = overrides.get(provider)
   if (override) return override(model)
   if (provider === 'gemini') {
@@ -127,7 +127,7 @@ export function chatProviderFor(aiConfig: { provider?: string; chatModel?: strin
 
 const chatBudgetEnv = z.object({
   AI_CHAT_RPM: z.coerce.number().int().min(1).max(1_000_000).default(10),
-  // A forum report puts the gemini-3.8-flash free tier at ~20 requests/day; raise this on a paid account.
+  // The Gemini free tier allows ~20 answer requests/day (forum report, and hit in live testing on gemini-3.5-flash); raise this on a paid account.
   AI_CHAT_RPD: z.coerce.number().int().min(1).max(100_000_000).default(20),
 })
 

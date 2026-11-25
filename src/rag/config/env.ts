@@ -48,7 +48,7 @@ const aiSchema = z
   .object({
     AI_PROVIDER: z.enum(['gemini', 'openai', 'groq', 'mistral']).default('gemini'),
     GEMINI_API_KEY: z.string().min(1).optional(),
-    GEMINI_CHAT_MODEL: z.string().min(1).default('gemini-3.8-flash'),
+    GEMINI_CHAT_MODEL: z.string().min(1).default('gemini-3.5-flash'),
     GEMINI_EMBEDDING_MODEL: z.string().min(1).default('gemini-embedding-001'),
     GEMINI_EMBEDDING_DIMENSIONS: intFromEnv(768, 128, 3072),
     OPENAI_API_KEY: z.string().min(1).optional(),
