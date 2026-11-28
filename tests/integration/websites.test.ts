@@ -99,6 +99,7 @@ describe('two-step delete', () => {
         // The initial crawl job was queued at creation (and cancelled by the delete).
         deleted: {
           rag_chunk_vectors_s1: 0,
+          rag_chunk_vectors_s2: 0,
           rag_webhook_nonces: 0,
           rag_cms_sync_requests: 0,
           rag_cms_sync_runs: 0,

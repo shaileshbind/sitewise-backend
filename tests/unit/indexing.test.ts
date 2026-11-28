@@ -143,9 +143,9 @@ describe('Gemini embedder', () => {
 })
 
 describe('embedding budget settings', () => {
-  it('defaults to the Gemini free tier and accepts overrides', () => {
-    expect(embedBudgetFromEnv({})).toEqual({ requestsPerMinute: 90, tokensPerMinute: 25_000, requestsPerDay: 950 })
-    expect(embedBudgetFromEnv({ AI_EMBED_RPM: '3000', AI_EMBED_TPM: '1000000', AI_EMBED_RPD: '' })).toEqual({ requestsPerMinute: 3000, tokensPerMinute: 1_000_000, requestsPerDay: 950 })
+  it('defaults to the Bedrock Cohere quota with headroom and accepts overrides', () => {
+    expect(embedBudgetFromEnv({})).toEqual({ requestsPerMinute: 1500, tokensPerMinute: 240_000, requestsPerDay: 50_000 })
+    expect(embedBudgetFromEnv({ AI_EMBED_RPM: '3000', AI_EMBED_TPM: '1000000', AI_EMBED_RPD: '' })).toEqual({ requestsPerMinute: 3000, tokensPerMinute: 1_000_000, requestsPerDay: 50_000 })
     expect(() => embedBudgetFromEnv({ AI_EMBED_RPM: '0' })).toThrow()
   })
 })

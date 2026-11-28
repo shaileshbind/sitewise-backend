@@ -55,7 +55,7 @@ async function put(path: string, body: string, title = 'Returns') {
 /** What search returns for a question: the chunk texts, through the real hybrid SQL. */
 async function found(query: string): Promise<string[]> {
   return withProjectTx(projectCtx(A), async (db) => {
-    const space = (await getSpace(db, 1))!
+    const space = (await getSpace(db, 2))!
     const vector = await createFakeEmbedder({ dimensions: space.dimensions, model: space.model }).embedQuery(query)
     return (await hybridSearch(db, space, vector, query, { candidates: 40, limit: 24, textSearchConfigs: ['english'] })).map((c) => c.content)
   })
@@ -80,7 +80,7 @@ beforeEach(async () => {
   await resetSchema()
   queue = new MemoryQueue()
   calls = 0
-  registerEmbeddingProvider('gemini', (space) => createFakeEmbedder({ dimensions: space.dimensions, model: space.model, onCall: (n) => (calls += n) }))
+  registerEmbeddingProvider('bedrock', (space) => createFakeEmbedder({ dimensions: space.dimensions, model: space.model, onCall: (n) => (calls += n) }))
   A = await createFixtureClient('Acme', 'https://acme.example/')
 })
 afterEach(() => clearEmbeddingProviders())
@@ -148,7 +148,7 @@ describe('a page stays searchable while it re-indexes', () => {
   it('a build that fails for good leaves the previous version answering', async () => {
     const id = await put('/returns', 'Acme returns are accepted within thirty days.')
     await run()
-    registerEmbeddingProvider('gemini', (space) => {
+    registerEmbeddingProvider('bedrock', (space) => {
       const fake = createFakeEmbedder({ dimensions: space.dimensions, model: space.model })
       return {
         ...fake,

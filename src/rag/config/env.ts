@@ -48,7 +48,15 @@ const coreSchema = z.object({
 
 const aiSchema = z
   .object({
-    AI_PROVIDER: z.enum(['gemini', 'openai', 'groq', 'mistral']).default('gemini'),
+    /** Legacy single switch, used when AI_ANSWER_PROVIDER / AI_EMBEDDING_PROVIDER are not set. */
+    AI_PROVIDER: z.enum(['bedrock', 'gemini', 'openai', 'groq', 'mistral']).default('bedrock'),
+    /** Which provider writes answers. */
+    AI_ANSWER_PROVIDER: z.enum(['bedrock', 'gemini']).optional(),
+    /** Which provider embeds. The provider of each embedding space is stored on the space; this only decides which keys are required. */
+    AI_EMBEDDING_PROVIDER: z.enum(['bedrock', 'gemini']).optional(),
+    // Bedrock signs with the AWS default credential chain (the server's IAM role, or keys in a local .env.local); no key variable is read here.
+    AWS_REGION: z.string().regex(/^[a-z]{2}(-[a-z]+)+-\d$/, 'must be an AWS region such as ap-south-1').default('ap-south-1'),
+    BEDROCK_CHAT_MODEL: z.string().min(1).default('global.anthropic.claude-haiku-5-5'),
     GEMINI_API_KEY: z.string().min(1).optional(),
     GEMINI_CHAT_MODEL: z.string().min(1).default('gemini-3.5-flash'),
     GEMINI_EMBEDDING_MODEL: z.string().min(1).default('gemini-embedding-001'),
@@ -59,9 +67,22 @@ const aiSchema = z
   })
   .superRefine((env, ctx) => {
     const required = { gemini: 'GEMINI_API_KEY', openai: 'OPENAI_API_KEY', groq: 'GROQ_API_KEY', mistral: 'MISTRAL_API_KEY' } as const
-    const name = required[env.AI_PROVIDER]
-    if (!env[name]) ctx.addIssue({ code: 'custom', path: [name], message: `is required when AI_PROVIDER=${env.AI_PROVIDER}` })
+    const used = [
+      ['AI_ANSWER_PROVIDER', answerProvider(env)],
+      ['AI_EMBEDDING_PROVIDER', env.AI_EMBEDDING_PROVIDER ?? env.AI_PROVIDER],
+    ] as const
+    const reported = new Set<string>()
+    for (const [variable, provider] of used) {
+      if (provider === 'bedrock') continue
+      const name = required[provider]
+      if (!env[name] && !reported.has(name) && reported.add(name)) ctx.addIssue({ code: 'custom', path: [name], message: `is required when ${variable}=${provider}` })
+    }
   })
+
+/** The provider that writes answers: AI_ANSWER_PROVIDER, else AI_PROVIDER. */
+export function answerProvider(env: { AI_ANSWER_PROVIDER?: string; AI_PROVIDER: string }): 'bedrock' | 'gemini' | 'openai' | 'groq' | 'mistral' {
+  return (env.AI_ANSWER_PROVIDER ?? env.AI_PROVIDER) as 'bedrock' | 'gemini' | 'openai' | 'groq' | 'mistral'
+}
 
 export type CoreEnv = z.infer<typeof coreSchema>
 export type AiEnv = z.infer<typeof aiSchema>

@@ -5,14 +5,15 @@ import { consumeRateLimit } from '../http/rateLimit'
 
 /**
  * Platform-wide budget for the embedding provider, shared by every worker through Postgres, so the combined load of
- * all clients stays under the provider's limits (section 9 "global limit"). Defaults match the Gemini free tier
- * (~100 requests/min, ~30k tokens/min, ~1,000 requests/day) with headroom; set the AI_EMBED_* variables when the
- * account's limits differ.
+ * all clients stays under the provider's limits (section 9 "global limit"). Defaults sit under the account's Cohere
+ * Embed v4 quota on Bedrock (2,000 requests/min, 300k tokens/min) with headroom; Bedrock has no daily quota, so the
+ * daily figure is a cost guard. Set the AI_EMBED_* variables when the account's limits differ (the Gemini free tier
+ * was 90 / 25,000 / 950).
  */
 
 export type EmbedBudget = { requestsPerMinute: number; tokensPerMinute: number; requestsPerDay: number }
 
-export const DEFAULT_EMBED_BUDGET: EmbedBudget = { requestsPerMinute: 90, tokensPerMinute: 25_000, requestsPerDay: 950 }
+export const DEFAULT_EMBED_BUDGET: EmbedBudget = { requestsPerMinute: 1500, tokensPerMinute: 240_000, requestsPerDay: 50_000 }
 
 const budgetEnv = z.object({
   AI_EMBED_RPM: z.coerce.number().int().min(1).max(1_000_000).default(DEFAULT_EMBED_BUDGET.requestsPerMinute),
@@ -20,7 +21,7 @@ const budgetEnv = z.object({
   AI_EMBED_RPD: z.coerce.number().int().min(1).max(100_000_000).default(DEFAULT_EMBED_BUDGET.requestsPerDay),
 })
 
-/** The budget from AI_EMBED_RPM / AI_EMBED_TPM / AI_EMBED_RPD, defaulting to the Gemini free tier. */
+/** The budget from AI_EMBED_RPM / AI_EMBED_TPM / AI_EMBED_RPD, defaulting to DEFAULT_EMBED_BUDGET. */
 export function embedBudgetFromEnv(env: Record<string, string | undefined> = process.env): EmbedBudget {
   const clean = Object.fromEntries(Object.entries(env).filter(([k, v]) => k.startsWith('AI_EMBED_') && v))
   const e = budgetEnv.parse(clean)

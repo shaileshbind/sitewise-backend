@@ -34,7 +34,7 @@ const words = (t: string) => new Set((t.toLowerCase().match(/[\p{L}\p{N}-]+/gu) 
 
 /** Picks the source sharing the most words with the question; declines below two shared words. */
 const faithfulModel: ChatProvider = {
-  provider: 'gemini',
+  provider: 'bedrock',
   model: 'fake-chat',
   async generate(req) {
     prompts.push(req)
@@ -98,8 +98,8 @@ beforeEach(async () => {
   await resetSchema()
   prompts.length = 0
   queue = new MemoryQueue()
-  registerEmbeddingProvider('gemini', (space) => createFakeEmbedder({ dimensions: space.dimensions, model: space.model }))
-  registerChatProvider('gemini', () => faithfulModel)
+  registerEmbeddingProvider('bedrock', (space) => createFakeEmbedder({ dimensions: space.dimensions, model: space.model }))
+  registerChatProvider('bedrock', () => faithfulModel)
 
   const a = await createWebsite(adminCtx(), await seedClient(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
   const b = await createWebsite(adminCtx(), await seedClient(), { name: 'Beta', websiteUrl: 'https://beta.example' }, publicResolver)

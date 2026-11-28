@@ -7,7 +7,7 @@ import { z } from 'zod'
 
 export const aiConfigSchema = z
   .object({
-    provider: z.enum(['gemini', 'openai', 'groq', 'mistral']).optional(),
+    provider: z.enum(['bedrock', 'gemini', 'openai', 'groq', 'mistral']).optional(),
     chatModel: z.string().min(1).max(100).optional(),
     temperature: z.number().min(0).max(1).optional(),
     maxAnswerTokens: z.number().int().min(64).max(4096).optional(),

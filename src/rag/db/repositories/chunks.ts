@@ -256,7 +256,10 @@ export async function releaseIndexClaim(db: ProjectDb, documentId: string): Prom
 
 // --- re-embedding (model change) -------------------------------------------------------------------------------------
 
-/** Switches the project's active space once every chunk has a vector in the target space; atomic. */
+/**
+ * Switches the project's active space once every chunk has a vector in the target space; atomic. A calibrated
+ * similarity threshold belongs to the old model's score scale, so it is cleared until the website is recalibrated.
+ */
 export async function completeReembedIfReady(db: ProjectDb, target: SpaceInfo): Promise<boolean> {
   const t = assertSpaceTable(target.tableName)
   const { rows } = await db.query<{ chunks: number; vectors: number }>(
@@ -267,7 +270,8 @@ export async function completeReembedIfReady(db: ProjectDb, target: SpaceInfo): 
   const { chunks, vectors } = rows[0]!
   if (vectors < chunks) return false
   const r = await db.query(
-    `UPDATE rag_websites SET active_embedding_space = $2, reembed_target_space = NULL, updated_at = now()
+    `UPDATE rag_websites SET active_embedding_space = $2, reembed_target_space = NULL,
+            retrieval_config = retrieval_config - 'similarityThreshold', updated_at = now()
      WHERE project_id = $1 AND reembed_target_space = $2`,
     [db.ctx.projectId, target.id],
   )

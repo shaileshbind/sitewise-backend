@@ -1,8 +1,9 @@
 import { ApiError as GenAiApiError, GoogleGenAI } from '@google/genai'
 import { z } from 'zod'
 
-import { getAiEnv, getCoreEnv } from '../config/env'
+import { answerProvider, getAiEnv, getCoreEnv } from '../config/env'
 import { consumeRateLimit } from '../http/rateLimit'
+import { createBedrockChat } from './bedrock'
 import { projectDailyCap } from './budget'
 import { EmbeddingError } from './embeddings'
 import { ProviderUnavailableError } from './registry'
@@ -105,6 +106,15 @@ export function clearChatProviders(): void {
   overrides.clear()
 }
 
+const bedrockChats = new Map<string, ChatProvider>()
+
+/** Bedrock model IDs name their vendor (`global.anthropic.…`, `anthropic.…`); Gemini model IDs start with `gemini`. */
+export function modelMatchesProvider(provider: string, model: string): boolean {
+  if (provider === 'bedrock') return /^([a-z]{2,6}\.)?anthropic\./.test(model)
+  if (provider === 'gemini') return model.startsWith('gemini')
+  return true
+}
+
 /** The chat provider for a client: its admin-set provider/model, else the platform default. */
 export function chatProviderFor(aiConfig: { provider?: string; chatModel?: string }): ChatProvider {
   let env
@@ -113,10 +123,20 @@ export function chatProviderFor(aiConfig: { provider?: string; chatModel?: strin
   } catch {
     env = null
   }
-  const provider = aiConfig.provider ?? env?.AI_PROVIDER ?? 'gemini'
-  const model = aiConfig.chatModel ?? env?.GEMINI_CHAT_MODEL ?? 'gemini-3.5-flash'
+  const provider = aiConfig.provider ?? (env ? answerProvider(env) : 'bedrock')
+  const defaultModel = provider === 'bedrock' ? (env?.BEDROCK_CHAT_MODEL ?? 'global.anthropic.claude-haiku-5-5') : (env?.GEMINI_CHAT_MODEL ?? 'gemini-3.5-flash')
+  // A model saved for another provider (e.g. a Gemini model on a website that now answers with Bedrock) is ignored.
+  const model = aiConfig.chatModel && modelMatchesProvider(provider, aiConfig.chatModel) ? aiConfig.chatModel : defaultModel
   const override = overrides.get(provider)
   if (override) return override(model)
+  if (provider === 'bedrock') {
+    if (getCoreEnv().NODE_ENV === 'test') throw new ProviderUnavailableError('real AI providers are not used in tests')
+    if (!env) throw new ProviderUnavailableError('the AI configuration is invalid')
+    const key = `${env.AWS_REGION}|${model}`
+    let chat = bedrockChats.get(key)
+    if (!chat) bedrockChats.set(key, (chat = createBedrockChat({ region: env.AWS_REGION, model })))
+    return chat
+  }
   if (provider === 'gemini') {
     if (!env?.GEMINI_API_KEY) throw new ProviderUnavailableError('GEMINI_API_KEY is not configured')
     return createGeminiChat({ apiKey: env.GEMINI_API_KEY, model })
@@ -127,9 +147,10 @@ export function chatProviderFor(aiConfig: { provider?: string; chatModel?: strin
 // --- platform-wide generation budget -------------------------------------------------------------------------------
 
 const chatBudgetEnv = z.object({
-  AI_CHAT_RPM: z.coerce.number().int().min(1).max(1_000_000).default(10),
-  // The Gemini free tier allows ~20 answer requests/day (forum report, and hit in live testing on gemini-3.5-flash); raise this on a paid account.
-  AI_CHAT_RPD: z.coerce.number().int().min(1).max(100_000_000).default(20),
+  // Bedrock allows Claude Haiku 5.5 10M tokens/min (~2,500 answers); these defaults are a cost guard, not the quota:
+  // 3,000 answers/day of ~4k tokens stays near the account's $50/month budget alert. Raise them deliberately.
+  AI_CHAT_RPM: z.coerce.number().int().min(1).max(1_000_000).default(120),
+  AI_CHAT_RPD: z.coerce.number().int().min(1).max(100_000_000).default(3000),
 })
 
 export function chatBudgetFromEnv(env: Record<string, string | undefined> = process.env) {

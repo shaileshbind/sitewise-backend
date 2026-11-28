@@ -40,7 +40,7 @@ const FILLER =
 
 /** Cites the first source after an optional delay, like a model that always answers. */
 const model: ChatProvider = {
-  provider: 'gemini',
+  provider: 'bedrock',
   model: 'fake-chat',
   async generate() {
     if (MODEL_MS) await new Promise((r) => setTimeout(r, MODEL_MS))
@@ -135,8 +135,8 @@ beforeAll(async () => {
   // The platform-wide AI budgets protect the Gemini free tier; the fakes don't need them.
   Object.assign(process.env, { AI_CHAT_RPM: '1000000', AI_CHAT_RPD: '1000000', AI_EMBED_RPM: '1000000', AI_EMBED_TPM: '100000000', AI_EMBED_RPD: '1000000' })
   await resetSchema()
-  registerEmbeddingProvider('gemini', (space) => createFakeEmbedder({ dimensions: space.dimensions, model: space.model }))
-  registerChatProvider('gemini', () => model)
+  registerEmbeddingProvider('bedrock', (space) => createFakeEmbedder({ dimensions: space.dimensions, model: space.model }))
+  registerChatProvider('bedrock', () => model)
 
   for (let c = 0; c < CLIENTS; c++) {
     const slug = `store${c}`

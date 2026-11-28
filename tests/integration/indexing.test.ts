@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { createFakeEmbedder } from '@/rag/ai/fake'
-import { clearEmbeddingProviders, registerEmbeddingProvider } from '@/rag/ai/registry'
+import { clearEmbeddingProviders, ProviderUnavailableError, registerEmbeddingProvider } from '@/rag/ai/registry'
 import { purgeDeletedWebsites, softDeleteWebsite } from '@/rag/websites/service'
 import { ensureWebsiteSource } from '@/rag/db/repositories/crawl'
 import { upsertWebsiteDocument } from '@/rag/db/repositories/documents'
@@ -15,7 +15,7 @@ import { createFixtureClient, drain, MemoryQueue } from './crawlHarness'
 import { adminCtx, projectCtx, rawAs, resetSchema, systemCtx } from './helpers'
 import { getPool } from '@/rag/db/pool'
 
-/** Indexing against real pgvector with a deterministic fake provider standing in for Gemini (same 768 dimensions). */
+/** Indexing against real pgvector with a deterministic fake provider standing in for Cohere Embed v4 on Bedrock (same 1536 dimensions). */
 
 let queue: MemoryQueue
 let calls: number
@@ -61,7 +61,7 @@ beforeEach(async () => {
   await resetSchema()
   queue = new MemoryQueue()
   calls = 0
-  registerEmbeddingProvider('gemini', (space) => createFakeEmbedder({ dimensions: space.dimensions, model: space.model, onCall: (n) => (calls += n) }))
+  registerEmbeddingProvider('bedrock', (space) => createFakeEmbedder({ dimensions: space.dimensions, model: space.model, onCall: (n) => (calls += n) }))
   A = await createFixtureClient('Acme', 'https://acme.example/')
   B = await createFixtureClient('Beta', 'https://beta.example/')
 })
@@ -78,12 +78,12 @@ describe('indexing pending documents', () => {
     expect((await docStatus(A)).map((d) => d.status)).toEqual(['indexed', 'indexed'])
     const chunks = await count('SELECT count(*)::int AS n FROM rag_document_chunks WHERE project_id = $1', [A])
     expect(chunks).toBeGreaterThan(2)
-    expect(await count('SELECT count(*)::int AS n FROM rag_chunk_vectors_s1 WHERE project_id = $1', [A])).toBe(chunks)
+    expect(await count('SELECT count(*)::int AS n FROM rag_chunk_vectors_s2 WHERE project_id = $1', [A])).toBe(chunks)
     const meta = await rawAs<{ embedding_model: string; embedding_dimensions: number; model_version: string; dims: number }>(
       { scope: 'platform' },
-      'SELECT DISTINCT embedding_model, embedding_dimensions, model_version, vector_dims(embedding) AS dims FROM rag_chunk_vectors_s1',
+      'SELECT DISTINCT embedding_model, embedding_dimensions, model_version, vector_dims(embedding) AS dims FROM rag_chunk_vectors_s2',
     )
-    expect(meta).toEqual([{ embedding_model: 'gemini-embedding-001', embedding_dimensions: 768, model_version: 'gemini-embedding-001@768', dims: 768 }])
+    expect(meta).toEqual([{ embedding_model: 'global.cohere.embed-v4:0', embedding_dimensions: 1536, model_version: 'global.cohere.embed-v4:0@1536', dims: 1536 }])
     // English documents get English full-text search (stemming): "shipping" matches "shipped".
     expect(await count(`SELECT count(*)::int AS n FROM rag_document_chunks WHERE tsv @@ plainto_tsquery('english', 'shipping') AND ts_config = 'english'::regconfig`)).toBe(chunks)
     expect(await count(`SELECT count(*)::int AS n FROM rag_usage_events WHERE project_id = $1 AND kind = 'embed_document'`, [A])).toBeGreaterThan(0)
@@ -124,17 +124,17 @@ describe('indexing pending documents', () => {
   })
 
   it('without a configured provider, documents wait (pending) instead of failing', async () => {
-    clearEmbeddingProviders()
-    const original = process.env.GEMINI_API_KEY
-    delete process.env.GEMINI_API_KEY
+    // Bedrock needs no key variable (it uses the AWS credential chain), so "not configured" is simulated.
+    registerEmbeddingProvider('bedrock', () => {
+      throw new ProviderUnavailableError('the AI configuration is invalid')
+    })
     await addDoc(A, '/widgets', 'Widgets', bodyOf('Widgets', 5))
     await run()
     expect((await docStatus(A))[0]).toMatchObject({ status: 'pending', index_attempts: 0 })
-    if (original) process.env.GEMINI_API_KEY = original
   })
 
   it('permanent provider errors fail the document with a reason; transient ones retry first', async () => {
-    registerEmbeddingProvider('gemini', (space) => ({
+    registerEmbeddingProvider('bedrock', (space) => ({
       ...createFakeEmbedder({ dimensions: space.dimensions }),
       embedDocuments: async () => {
         const { EmbeddingError } = await import('@/rag/ai/embeddings')
@@ -145,7 +145,7 @@ describe('indexing pending documents', () => {
     await run()
     expect((await docStatus(A))[0]).toMatchObject({ status: 'failed', error: 'embedding provider returned HTTP 400' })
 
-    registerEmbeddingProvider('gemini', (space) => ({
+    registerEmbeddingProvider('bedrock', (space) => ({
       ...createFakeEmbedder({ dimensions: space.dimensions }),
       embedDocuments: async () => {
         const { EmbeddingError } = await import('@/rag/ai/embeddings')
@@ -162,7 +162,7 @@ describe('indexing pending documents', () => {
     process.env.AI_EMBED_RPM = '1'
     await addDoc(A, '/big', 'Big', bodyOf('Big', 1500)) // ~90 chunks: several provider requests
     await drain(queue, { queue, batchesPerTask: 1 } as never, { maxSteps: 10 }).catch(() => {})
-    const stored = await count('SELECT count(*)::int AS n FROM rag_chunk_vectors_s1 WHERE project_id = $1', [A])
+    const stored = await count('SELECT count(*)::int AS n FROM rag_chunk_vectors_s2 WHERE project_id = $1', [A])
     const chunks = await count('SELECT count(*)::int AS n FROM rag_document_chunks WHERE project_id = $1', [A])
     expect(stored).toBeGreaterThan(0)
     expect(stored).toBeLessThan(chunks)
@@ -177,7 +177,7 @@ describe('indexing pending documents', () => {
 
   it('a document that changed while being indexed is not marked indexed with stale chunks', async () => {
     const id = await addDoc(A, '/widgets', 'Widgets', bodyOf('Widgets', 5))
-    registerEmbeddingProvider('gemini', (space) => {
+    registerEmbeddingProvider('bedrock', (space) => {
       const fake = createFakeEmbedder({ dimensions: space.dimensions })
       return {
         ...fake,
@@ -198,7 +198,7 @@ describe('isolation', () => {
     await addDoc(B, '/beta', 'Beta', bodyOf('Beta', 5))
     expect(await handleDocIndex({ projectId: B, documentId: aDoc }, { queue })).toBe('skipped')
     await run()
-    const seenFromA = await rawAs<{ project_id: string }>({ scope: 'project', projectId: A }, 'SELECT DISTINCT project_id FROM rag_chunk_vectors_s1')
+    const seenFromA = await rawAs<{ project_id: string }>({ scope: 'project', projectId: A }, 'SELECT DISTINCT project_id FROM rag_chunk_vectors_s2')
     expect(seenFromA.map((r) => r.project_id)).toEqual([A])
     const chunksFromA = await rawAs<{ project_id: string }>({ scope: 'project', projectId: A }, 'SELECT DISTINCT project_id FROM rag_document_chunks')
     expect(chunksFromA.map((r) => r.project_id)).toEqual([A])
@@ -220,10 +220,10 @@ describe('isolation', () => {
     await run()
     await softDeleteWebsite(adminCtx(), A, { confirmName: 'Acme', graceDays: 0 })
     await purgeDeletedWebsites(systemCtx())
-    for (const t of ['rag_chunk_vectors_s1', 'rag_document_chunks', 'rag_usage_events', 'rag_documents']) {
+    for (const t of ['rag_chunk_vectors_s2', 'rag_document_chunks', 'rag_usage_events', 'rag_documents']) {
       expect({ t, n: await count(`SELECT count(*)::int AS n FROM ${t} WHERE project_id = $1`, [A]) }).toEqual({ t, n: 0 })
     }
-    expect(await count('SELECT count(*)::int AS n FROM rag_chunk_vectors_s1 WHERE project_id = $1', [B])).toBeGreaterThan(0)
+    expect(await count('SELECT count(*)::int AS n FROM rag_chunk_vectors_s2 WHERE project_id = $1', [B])).toBeGreaterThan(0)
   })
 })
 
@@ -232,14 +232,14 @@ describe('model change', () => {
     // A second space, as a future migration would add it.
     await getPool().query(`SELECT set_config('app.scope', 'platform', false)`)
     await getPool().query(`INSERT INTO rag_embedding_spaces (id, provider, model, dimensions, model_version, table_name, status)
-                           VALUES (2, 'fake', 'fake-embedding-16', 16, 'fake-embedding-16@16', 'rag_chunk_vectors_s2', 'building')`)
-    await getPool().query(spaceTableSql(2, 16))
+                           VALUES (3, 'fake', 'fake-embedding-16', 16, 'fake-embedding-16@16', 'rag_chunk_vectors_s3', 'building')`)
+    await getPool().query(spaceTableSql(3, 16))
     await getPool().query(`SELECT set_config('app.scope', '', false)`)
 
     await addDoc(A, '/widgets', 'Widgets', bodyOf('Widgets', 40))
     await addDoc(B, '/beta', 'Beta', bodyOf('Beta', 5))
     await run()
-    await startReembed(adminCtx(), A, 2)
+    await startReembed(adminCtx(), A, 3)
     // A document indexed during the change gets vectors in both spaces.
     await addDoc(A, '/new', 'New', bodyOf('New', 5))
     await run()
@@ -249,13 +249,13 @@ describe('model change', () => {
       'SELECT active_embedding_space, reembed_target_space FROM rag_websites WHERE project_id = $1',
       [A],
     )
-    expect(client[0]).toEqual({ active_embedding_space: 2, reembed_target_space: null })
+    expect(client[0]).toEqual({ active_embedding_space: 3, reembed_target_space: null })
     const chunks = await count('SELECT count(*)::int AS n FROM rag_document_chunks WHERE project_id = $1', [A])
+    expect(await count('SELECT count(*)::int AS n FROM rag_chunk_vectors_s3 WHERE project_id = $1', [A])).toBe(chunks)
     expect(await count('SELECT count(*)::int AS n FROM rag_chunk_vectors_s2 WHERE project_id = $1', [A])).toBe(chunks)
-    expect(await count('SELECT count(*)::int AS n FROM rag_chunk_vectors_s1 WHERE project_id = $1', [A])).toBe(chunks)
     // The other client is untouched.
-    expect(await count('SELECT count(*)::int AS n FROM rag_chunk_vectors_s2 WHERE project_id = $1', [B])).toBe(0)
-    expect((await rawAs<{ s: number }>({ scope: 'platform' }, 'SELECT active_embedding_space AS s FROM rag_websites WHERE project_id = $1', [B]))[0]!.s).toBe(1)
-    await expect(startReembed(adminCtx(), A, 2)).rejects.toMatchObject({ code: 'conflict' })
+    expect(await count('SELECT count(*)::int AS n FROM rag_chunk_vectors_s3 WHERE project_id = $1', [B])).toBe(0)
+    expect((await rawAs<{ s: number }>({ scope: 'platform' }, 'SELECT active_embedding_space AS s FROM rag_websites WHERE project_id = $1', [B]))[0]!.s).toBe(2)
+    await expect(startReembed(adminCtx(), A, 3)).rejects.toMatchObject({ code: 'conflict' })
   })
 })
