@@ -4,7 +4,7 @@ import { getPool } from '@/rag/db/pool'
 import { RAG_SCHEMA_STEPS } from '@/rag/db/schema'
 import { checkReadiness } from '@/rag/ops/readiness'
 
-import { dropSchema, rawAs, resetSchema, seedClient } from './helpers'
+import { dropSchema, rawAs, resetSchema, seedWebsite } from './helpers'
 
 const ragObjects = async () =>
   (
@@ -24,7 +24,7 @@ describe('rag migrations', () => {
     for (const step of RAG_SCHEMA_STEPS) await getPool().query(step.up)
     await dropSchema()
     for (const step of RAG_SCHEMA_STEPS) await getPool().query(step.up)
-    expect(await ragObjects()).toEqual(expect.arrayContaining(['rag_clients', 'rag_documents', 'rag_crawl_urls']))
+    expect(await ragObjects()).toEqual(expect.arrayContaining(['rag_websites', 'rag_documents', 'rag_crawl_urls']))
   })
 
   it('forces row-level security on every table with a project_id, except the append-only audit log policy set', async () => {
@@ -41,25 +41,25 @@ describe('rag migrations', () => {
 describe('row-level security defaults', () => {
   beforeAll(async () => {
     await resetSchema()
-    await seedClient('Acme', 'https://acme.example')
+    await seedWebsite('Acme', 'https://acme.example')
   })
 
   it('shows nothing when no scope or project is set', async () => {
-    expect(await rawAs({}, 'SELECT * FROM rag_clients')).toEqual([])
+    expect(await rawAs({}, 'SELECT * FROM rag_websites')).toEqual([])
     expect(await rawAs({}, 'SELECT * FROM rag_credentials')).toEqual([])
     expect(await rawAs({}, 'SELECT * FROM rag_audit_logs')).toEqual([])
     // Even the table owner (the app role) is subject to RLS because it is FORCEd.
-    expect((await getPool().query('SELECT * FROM rag_clients')).rows).toEqual([])
+    expect((await getPool().query('SELECT * FROM rag_websites')).rows).toEqual([])
   })
 
   it('shows nothing for a random project ID', async () => {
-    expect(await rawAs({ scope: 'project', projectId: '00000000-0000-4000-8000-000000000000' }, 'SELECT * FROM rag_clients')).toEqual([])
+    expect(await rawAs({ scope: 'project', projectId: '00000000-0000-4000-8000-000000000000' }, 'SELECT * FROM rag_websites')).toEqual([])
   })
 
   it('auth scope can read credentials but not change them', async () => {
     expect((await rawAs({ scope: 'auth' }, 'SELECT id FROM rag_credentials')).length).toBe(1)
     expect(await rawAs({ scope: 'auth' }, 'UPDATE rag_credentials SET label = $1 RETURNING id', ['x'])).toEqual([])
-    expect(await rawAs({ scope: 'auth' }, 'DELETE FROM rag_clients RETURNING id')).toEqual([])
+    expect(await rawAs({ scope: 'auth' }, 'DELETE FROM rag_websites RETURNING id')).toEqual([])
   })
 
   it('audit log is append-only, even in platform scope', async () => {

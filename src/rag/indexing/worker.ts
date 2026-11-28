@@ -2,7 +2,7 @@ import { reserveEmbedBudget } from '../ai/budget'
 import { EmbeddingError, toVectorLiteral, type EmbeddingProvider } from '../ai/embeddings'
 import { embeddingProviderFor, ProviderUnavailableError, type SpaceInfo } from '../ai/registry'
 import { chunkDocument } from '../chunking/chunker'
-import { getOwnClient, type Client } from '../db/repositories/clients'
+import { canIndex, getOwnWebsite, type Website } from '../db/repositories/websites'
 import {
   chunkHashes,
   chunksMissingVectors,
@@ -56,7 +56,7 @@ const TS_CONFIG_BY_LANGUAGE: Record<string, string> = {
 }
 
 /** Full-text configuration: the client's setting, else the document language, else language-neutral 'simple'. */
-export function textSearchConfigFor(client: Client, language: string | null): string {
+export function textSearchConfigFor(client: Website, language: string | null): string {
   if (client.indexingConfig.textSearchConfig) return client.indexingConfig.textSearchConfig
   const primary = language?.toLowerCase().split(/[-_]/)[0]
   return (primary && TS_CONFIG_BY_LANGUAGE[primary]) || 'simple'
@@ -103,7 +103,7 @@ async function embedMissing(ctx: ProjectContext, space: SpaceInfo, documentId: s
   return left.length ? { done: false, retryAfterSeconds: 0 } : { done: true }
 }
 
-async function spacesFor(ctx: ProjectContext, client: Client): Promise<SpaceInfo[]> {
+async function spacesFor(ctx: ProjectContext, client: Website): Promise<SpaceInfo[]> {
   return withProjectTx(ctx, async (db) => {
     const ids = [client.activeEmbeddingSpace, client.reembedTargetSpace].filter((x): x is number => typeof x === 'number')
     const spaces: SpaceInfo[] = []
@@ -123,9 +123,9 @@ export async function handleDocIndex(data: JobPayloads['doc.index'], deps: Index
 
   // 1. Re-check, chunk, store chunks (carrying over unchanged vectors).
   const prepared = await withProjectTx(ctx, async (db) => {
-    const client = await getOwnClient(db)
+    const client = await getOwnWebsite(db)
     const doc = await loadDocumentForIndex(db, data.documentId, { forUpdate: true })
-    if (!client || client.status !== 'active' || !doc || doc.status !== 'pending') {
+    if (!client || !canIndex(client) || !doc || doc.status !== 'pending') {
       if (doc) await releaseIndexClaim(db, doc.id)
       return null
     }
@@ -195,8 +195,8 @@ export async function handleDocIndex(data: JobPayloads['doc.index'], deps: Index
 export async function handleReembed(data: JobPayloads['embed.reembed'], deps: IndexDeps): Promise<'switched' | 'progress' | 'skipped'> {
   const ctx = systemContext(data.projectId, 'embed.reembed')
   const target = await withProjectTx(ctx, async (db) => {
-    const client = await getOwnClient(db)
-    if (!client || client.status !== 'active' || client.reembedTargetSpace !== data.spaceId) return null
+    const client = await getOwnWebsite(db)
+    if (!client || !canIndex(client) || client.reembedTargetSpace !== data.spaceId) return null
     return getSpace(db, data.spaceId)
   })
   if (!target) return 'skipped'

@@ -4,25 +4,48 @@ import { issueCredential } from '../rag/credentials/service'
 import { getPool } from '../rag/db/pool'
 import { audit } from '../rag/db/repositories/audit'
 import { insertClient } from '../rag/db/repositories/clients'
+import { getPlanByCode } from '../rag/db/repositories/plans'
+import { insertWebsite } from '../rag/db/repositories/websites'
 import { ensureWebsiteSource } from '../rag/db/repositories/crawl'
 import { upsertWebsiteDocument } from '../rag/db/repositories/documents'
 import { withPlatformTx, withProjectTx } from '../rag/db/tx'
-import { createAdminContext, createProjectContext } from '../rag/tenancy/context'
+import { createAdminContext, createProjectContext, type AdminContext } from '../rag/tenancy/context'
 
 /**
- * Two demo clients with realistic pages, for trying the dashboard locally (Phase 8 "two seeded clients"):
+ * Two demo clients with realistic pages, for trying the dashboard locally: Northwind Outdoor with two websites (its
+ * shop and its help centre) and Harbor Bakery with one (v1 Phase 8, v2 Phase 3):
  *
  *   npm run seed:demo
  *
  * Their sites use the reserved .example domain, so no crawl is queued; the pages are stored directly as crawled
  * documents and indexed by the worker (`npm run worker`) with the configured embedding model. Run again any time:
- * existing demo clients are kept and their pages refreshed. New API keys are printed once, on first creation only.
+ * existing demo clients and websites are kept and their pages refreshed. New API keys are printed once, on first creation only.
  * Local development only.
  */
 
 type Page = { path: string; title: string; body: string }
 
-const DEMOS: { name: string; site: string; origin: string; pages: Page[] }[] = [
+type DemoSite = { name: string; site: string; origin: string; pages: Page[] }
+
+const NORTHWIND_HELP: DemoSite = {
+  name: 'Northwind Help Center (demo)',
+  site: 'https://help.northwind-outdoor.example/',
+  origin: 'https://help.northwind-outdoor.example',
+  pages: [
+    {
+      path: '/tents/pitching',
+      title: 'Pitching your tent',
+      body: '# Pitching your tent\n\n1. Lay the footprint flat with the logo facing up.\n2. Clip the inner tent to the colour-coded poles.\n3. Throw the fly over and match the coloured corners.\n4. Peg the corners at 45 degrees, then tension the guy lines.\n\nPractise once at home before your first trip.',
+    },
+    {
+      path: '/tents/repairs',
+      title: 'Tent repairs',
+      body: '# Tent repairs\n\nSmall holes in the fly can be patched with the repair kit in the stuff sack. Broken pole sections are replaced free of charge under the 10-year warranty; send a photo to warranty@northwind-outdoor.example. Seam sealing is available in our Portland store for $25.',
+    },
+  ],
+}
+
+const SITES: DemoSite[] = [
   {
     name: 'Northwind Outdoor (demo)',
     site: 'https://northwind-outdoor.example/',
@@ -84,63 +107,82 @@ const DEMOS: { name: string; site: string; origin: string; pages: Page[] }[] = [
   },
 ]
 
+const DEMOS: { client: string; plan: string; sites: DemoSite[] }[] = [
+  { client: 'Northwind Outdoor (demo)', plan: 'growth', sites: [SITES[0]!, NORTHWIND_HELP] },
+  { client: 'Harbor Bakery (demo)', plan: 'starter', sites: [SITES[1]!] },
+]
+
 async function main() {
   const admin = createAdminContext({ actor: { type: 'system', job: 'seed-demo' }, meta: { requestId: 'seed-demo', ip: null } })
-  for (const demo of DEMOS) {
-    const host = new URL(demo.site).hostname
-    const created = await withPlatformTx(admin, async (db) => {
-      const { rows } = await db.query<{ project_id: string }>(`SELECT project_id FROM rag_clients WHERE website_url = $1 AND deleted_at IS NULL`, [demo.site])
-      if (rows[0]) return { projectId: rows[0].project_id, keys: null }
-      const client = await insertClient(db, { name: demo.name, websiteUrl: demo.site, websiteHost: host, allowedOrigins: [demo.origin], quotaMonthlyRequests: 500 })
-      await ensureWebsiteSource(db, client.projectId)
-      await audit(db, { action: 'client.create', targetType: 'client', targetId: client.projectId, projectId: client.projectId, details: { name: demo.name, seeded: true } })
-      const secret = await issueCredential(db, { projectId: client.projectId, kind: 'secret', label: 'Demo secret key' })
-      const publishable = await issueCredential(db, { projectId: client.projectId, kind: 'publishable', label: 'Demo widget key' })
-      return { projectId: client.projectId, keys: { secret: secret.token, publishable: publishable.token } }
+  for (const group of DEMOS) {
+    const clientId = await withPlatformTx(admin, async (db) => {
+      const { rows } = await db.query<{ client_id: string }>(`SELECT client_id FROM rag_clients WHERE name = $1 AND deleted_at IS NULL`, [group.client])
+      if (rows[0]) return rows[0].client_id
+      const plan = await getPlanByCode(db, group.plan)
+      if (!plan) throw new Error(`plan ${group.plan} is missing`)
+      const client = await insertClient(db, { name: group.client, companyName: group.client.replace(' (demo)', ''), planId: plan.id }, 'active')
+      await audit(db, { action: 'client.create', targetType: 'client', targetId: client.clientId, details: { name: group.client, seeded: true } })
+      return client.clientId
     })
-
-    const ctx = createProjectContext({ projectId: created.projectId, actor: { type: 'system', job: 'seed-demo' }, scopes: [], meta: { requestId: 'seed-demo', ip: null } })
-    await withProjectTx(ctx, async (db) => {
-      const sourceId = await ensureWebsiteSource(db, created.projectId)
-      // A finished crawl, so the crawler screen has history to show.
-      const job = await db.query<{ id: string }>(
-        `INSERT INTO rag_crawl_jobs (project_id, kind, state, seed_url, max_pages, max_depth, total, processed, robots_status, started_at, finished_at, created_by, dispatch_requested_at)
-         VALUES ($1, 'initial', 'completed', $2, 500, 5, $3, $3, 200, now() - interval '5 minutes', now(), 'system:seed-demo', NULL) RETURNING id::text`,
-        [created.projectId, demo.site, demo.pages.length],
-      )
-      for (const page of demo.pages) {
-        const url = new URL(page.path, demo.site).toString()
-        const saved = await upsertWebsiteDocument(db, {
-          sourceId,
-          normalizedUrl: url,
-          sourceUrl: url,
-          title: page.title,
-          language: 'en',
-          body: page.body,
-          metadata: { seeded: true },
-          contentHash: createHash('sha256').update(`${page.title}\n${page.body}`).digest(),
-          etag: null,
-          lastModified: null,
-          crawlJobId: job.rows[0]!.id,
-        })
-        await db.query(
-          `INSERT INTO rag_crawl_urls (project_id, crawl_job_id, url, depth, discovered_from, status, http_status, document_id)
-           VALUES ($1, $2, $3, 0, 'sitemap', 'done', 200, $4) ON CONFLICT DO NOTHING`,
-          [created.projectId, job.rows[0]!.id, url, saved.id],
-        )
-      }
-    })
-
-    console.log(`\n${demo.name}\n  project ID: ${created.projectId}\n  pages: ${demo.pages.length} (indexed by the worker)`)
-    if (created.keys) {
-      console.log(`  secret key (shown once):      ${created.keys.secret}`)
-      console.log(`  publishable key (shown once): ${created.keys.publishable}  (allowed origin ${demo.origin})`)
-    } else {
-      console.log('  already existed: pages refreshed, no new keys issued')
-    }
+    console.log(`\n${group.client}  (client ID ${clientId})`)
+    for (const demo of group.sites) await seedSite(admin, clientId, demo)
   }
   console.log('\nRun `npm run worker` to index the pages, then open the dashboard.')
   await getPool().end()
+}
+
+async function seedSite(admin: AdminContext, clientId: string, demo: DemoSite): Promise<void> {
+  const host = new URL(demo.site).hostname
+  const created = await withPlatformTx(admin, async (db) => {
+    const { rows } = await db.query<{ project_id: string }>(`SELECT project_id FROM rag_websites WHERE website_url = $1 AND deleted_at IS NULL`, [demo.site])
+    if (rows[0]) return { projectId: rows[0].project_id, keys: null }
+    const website = await insertWebsite(db, { clientId, name: demo.name, websiteUrl: demo.site, websiteHost: host, allowedOrigins: [demo.origin], quotaMonthlyRequests: 500 })
+    await ensureWebsiteSource(db, website.projectId)
+    await audit(db, { action: 'website.create', targetType: 'website', targetId: website.projectId, projectId: website.projectId, details: { clientId, name: demo.name, seeded: true } })
+    const secret = await issueCredential(db, { projectId: website.projectId, kind: 'secret', label: 'Demo secret key' })
+    const publishable = await issueCredential(db, { projectId: website.projectId, kind: 'publishable', label: 'Demo widget key' })
+    return { projectId: website.projectId, keys: { secret: secret.token, publishable: publishable.token } }
+  })
+
+  const ctx = createProjectContext({ projectId: created.projectId, actor: { type: 'system', job: 'seed-demo' }, scopes: [], meta: { requestId: 'seed-demo', ip: null } })
+  await withProjectTx(ctx, async (db) => {
+    const sourceId = await ensureWebsiteSource(db, created.projectId)
+    // A finished crawl, so the crawler screen has history to show.
+    const job = await db.query<{ id: string }>(
+      `INSERT INTO rag_crawl_jobs (project_id, kind, state, seed_url, max_pages, max_depth, total, processed, robots_status, started_at, finished_at, created_by, dispatch_requested_at)
+       VALUES ($1, 'initial', 'completed', $2, 500, 5, $3, $3, 200, now() - interval '5 minutes', now(), 'system:seed-demo', NULL) RETURNING id::text`,
+      [created.projectId, demo.site, demo.pages.length],
+    )
+    for (const page of demo.pages) {
+      const url = new URL(page.path, demo.site).toString()
+      const saved = await upsertWebsiteDocument(db, {
+        sourceId,
+        normalizedUrl: url,
+        sourceUrl: url,
+        title: page.title,
+        language: 'en',
+        body: page.body,
+        metadata: { seeded: true },
+        contentHash: createHash('sha256').update(`${page.title}\n${page.body}`).digest(),
+        etag: null,
+        lastModified: null,
+        crawlJobId: job.rows[0]!.id,
+      })
+      await db.query(
+        `INSERT INTO rag_crawl_urls (project_id, crawl_job_id, url, depth, discovered_from, status, http_status, document_id)
+         VALUES ($1, $2, $3, 0, 'sitemap', 'done', 200, $4) ON CONFLICT DO NOTHING`,
+        [created.projectId, job.rows[0]!.id, url, saved.id],
+      )
+    }
+  })
+
+  console.log(`  ${demo.name}\n    website ID: ${created.projectId}\n    pages: ${demo.pages.length} (indexed by the worker)`)
+  if (created.keys) {
+    console.log(`    secret key (shown once):      ${created.keys.secret}`)
+    console.log(`    publishable key (shown once): ${created.keys.publishable}  (allowed origin ${demo.origin})`)
+  } else {
+    console.log('    already existed: pages refreshed, no new keys issued')
+  }
 }
 
 main().catch(async (err) => {

@@ -78,7 +78,7 @@ export async function insertSearchLog(db: ProjectDb, l: SearchLog): Promise<void
 /** Retention (section 11): deletes logs older than each client's retention period. Platform scope. */
 export async function pruneSearchLogs(db: PlatformDb): Promise<number> {
   const r = await db.query(
-    `DELETE FROM rag_search_logs l USING rag_clients c
+    `DELETE FROM rag_search_logs l USING rag_websites c
      WHERE l.project_id = c.project_id AND l.created_at < now() - make_interval(days => c.log_retention_days)`,
   )
   return r.rowCount ?? 0

@@ -1,7 +1,7 @@
 import { getCoreEnv } from '../config/env'
 import { open as openSealed } from '../crypto/aead'
 import { getKeyRing } from '../crypto/keys'
-import { getOwnClient, type Client } from '../db/repositories/clients'
+import { canIndex, getOwnWebsite, type Website } from '../db/repositories/websites'
 import {
   addRunProgress,
   cmsDocumentsNotSeen,
@@ -40,13 +40,13 @@ const MASS_REMOVAL_FLOOR = 20
 const systemContext = (projectId: string, job: string): ProjectContext =>
   createProjectContext({ projectId, actor: { type: 'system', job }, scopes: [], meta: { requestId: `job_${job}`, ip: null } })
 
-type Loaded = { client: Client; source: CmsSourceRow; config: CmsConfig }
+type Loaded = { client: Website; source: CmsSourceRow; config: CmsConfig }
 
-/** The client must be active and the source enabled, configured and holding a key. */
+/** The website must be indexable and the source enabled, configured and holding a key. */
 async function loadSource(ctx: ProjectContext, sourceId: string): Promise<Loaded | null> {
   return withProjectTx(ctx, async (db) => {
-    const client = await getOwnClient(db)
-    if (!client || client.status !== 'active') return null
+    const client = await getOwnWebsite(db)
+    if (!client || !canIndex(client)) return null
     const source = await getCmsSourceById(db, sourceId)
     if (!source || !source.enabled || !source.tokenEnc || source.tokenKv === null) return null
     const config = cmsConfigSchema.safeParse(source.config)
@@ -72,7 +72,7 @@ export function cmsClientFor(l: Loaded, deps: NetDeps): PayloadClient {
   })
 }
 
-const siteOf = (c: Client) => ({ host: c.websiteHost, includeSubdomains: c.includeSubdomains })
+const siteOf = (c: Website) => ({ host: c.websiteHost, includeSubdomains: c.includeSubdomains })
 
 // --- cms.sync-record (webhook) -------------------------------------------------------------------------------------
 
@@ -131,7 +131,7 @@ export async function handleCmsSyncPage(data: JobPayloads['cms.sync-page'], deps
   if (!run || run.state !== 'running') return
   const loaded = await loadSource(ctx, run.sourceId)
   if (!loaded) {
-    await withProjectTx(ctx, (db) => finishCmsRun(db, run.id, 'cancelled', { error: 'Client inactive or CMS source disabled' }))
+    await withProjectTx(ctx, (db) => finishCmsRun(db, run.id, 'cancelled', { error: 'Website or client inactive, or CMS source disabled' }))
     return
   }
   const collection = loaded.config.collections.find((c) => c.slug === data.collection)

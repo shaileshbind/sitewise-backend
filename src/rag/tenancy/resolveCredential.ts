@@ -78,7 +78,8 @@ export async function resolveCredential(req: AuthRequest): Promise<AuthResult> {
   if (found.revokedAt) return fail('revoked')
   if (found.expiresAt && found.expiresAt <= now) return fail('expired')
   if (found.overlapUntil && found.overlapUntil <= now) return fail('expired')
-  if (found.clientDeleted || found.clientStatus !== 'active') return fail('client_inactive')
+  // Both the website and its client must be live; a pending, inactive or suspended client serves no searches.
+  if (found.websiteDeleted || found.websiteStatus !== 'active' || found.clientStatus !== 'active') return fail('client_inactive')
   if (!found.scopes.includes(req.requiredScope)) return fail('missing_scope')
   if (found.kind === 'publishable' && (!req.origin || !found.allowedOrigins.includes(req.origin))) return fail('origin_not_allowed')
 

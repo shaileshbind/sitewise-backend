@@ -1,15 +1,15 @@
 import { z } from 'zod'
 
 import { issueCredential, SCOPES } from '@/rag/credentials/service'
-import { getClient } from '@/rag/db/repositories/clients'
+import { getWebsite } from '@/rag/db/repositories/websites'
 import { listCredentials } from '@/rag/db/repositories/credentials'
 import { withPlatformTx } from '@/rag/db/tx'
 import { adminRoute } from '@/rag/http/adminRoute'
 import { ApiError } from '@/rag/http/errors'
-import { parseParams, projectIdParam } from '@/rag/http/params'
+import { parseParams, websiteIdParam } from '@/rag/http/params'
 import { jsonResponse, readJson } from '@/rag/http/route'
 
-type Params = { projectId: string }
+type Params = { websiteId: string }
 
 const createBody = z
   .object({
@@ -21,20 +21,20 @@ const createBody = z
   .strict()
 
 export const GET = adminRoute<Params>('credentials.list', async ({ params, admin }) => {
-  const { projectId } = parseParams(projectIdParam, params)
+  const { projectId } = parseParams(websiteIdParam, params)
   return withPlatformTx(admin, async (db) => {
-    if (!(await getClient(db, projectId))) throw new ApiError('not_found', 'Client not found')
+    if (!(await getWebsite(db, projectId))) throw new ApiError('not_found', 'Website not found')
     return { items: await listCredentials(db, projectId) }
   })
 })
 
 export const POST = adminRoute<Params>('credentials.create', async ({ req, params, admin, requestId }) => {
-  const { projectId } = parseParams(projectIdParam, params)
+  const { projectId } = parseParams(websiteIdParam, params)
   const input = await readJson(req, createBody, 4 * 1024)
   const issued = await withPlatformTx(admin, async (db) => {
-    const client = await getClient(db, projectId, { forUpdate: true })
-    if (!client) throw new ApiError('not_found', 'Client not found')
-    if (client.status === 'pending_deletion') throw new ApiError('conflict', 'Client is scheduled for deletion')
+    const client = await getWebsite(db, projectId, { forUpdate: true })
+    if (!client) throw new ApiError('not_found', 'Website not found')
+    if (client.status === 'pending_deletion') throw new ApiError('conflict', 'Website is scheduled for deletion')
     return issueCredential(db, {
       projectId,
       kind: input.kind,

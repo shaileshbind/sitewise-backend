@@ -2,7 +2,7 @@ import { NextRequest } from 'next/server'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import { POST as webhookRoute } from '@/app/api/v1/webhooks/payload/[sourceId]/route'
-import { changeClientStatus } from '@/rag/clients/service'
+import { changeWebsiteStatus } from '@/rag/websites/service'
 import { buildRagWebhookRequest } from '@/rag/cms/clientHook'
 import { configureCmsSource, disconnectCmsSource, getCmsSourceView, rotateWebhookSecret, startCmsSync, testCmsSource } from '@/rag/cms/service'
 import { handleCmsSyncRecord } from '@/rag/cms/worker'
@@ -251,9 +251,9 @@ describe('webhook security', () => {
 
   it('accepts but drops events for inactive clients, disabled sources and unconfigured collections', async () => {
     expect((await webhook('authors', '1', 'update')).body.outcome).toBe('ignored')
-    await changeClientStatus(adminCtx(), A, 'inactive')
+    await changeWebsiteStatus(adminCtx(), A, 'inactive')
     expect((await webhook('posts', '1', 'update')).body.outcome).toBe('ignored')
-    await changeClientStatus(adminCtx(), A, 'active')
+    await changeWebsiteStatus(adminCtx(), A, 'active')
     await configureCmsSource(adminCtx(), A, { config: cmsConfig(), enabled: false }, net())
     expect((await webhook('posts', '1', 'update')).body.outcome).toBe('ignored')
     expect(await rawAs({ scope: 'platform' }, 'SELECT 1 FROM rag_cms_sync_requests')).toEqual([])

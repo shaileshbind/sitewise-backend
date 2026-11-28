@@ -5,14 +5,14 @@ import { handleCmsSyncPage, handleCmsSyncRecord } from '@/rag/cms/worker'
 import { handleCrawlPage, handleCrawlPlan, type CrawlerDeps } from '@/rag/crawler/worker'
 import { handleDocIndex, handleReembed } from '@/rag/indexing/worker'
 import { startCrawl } from '@/rag/crawler/service'
-import { insertClient } from '@/rag/db/repositories/clients'
+import { insertWebsite } from '@/rag/db/repositories/websites'
 import { ensureWebsiteSource, type CrawlKind } from '@/rag/db/repositories/crawl'
 import { withPlatformTx } from '@/rag/db/tx'
 import { checkIp } from '@/rag/net/ipPolicy'
 import { dispatchPending } from '@/rag/jobs/maintenance'
 import type { JobName, JobPayloads, JobQueue } from '@/rag/jobs/queue'
 
-import { adminCtx } from './helpers'
+import { adminCtx, seedClient } from './helpers'
 
 /** In-memory queue for deterministic tests: jobs run when the test drains them. Delays are ignored. */
 export class MemoryQueue implements JobQueue {
@@ -169,11 +169,12 @@ export function fixtureDeps(fx: FixtureServer, queue: MemoryQueue, extra: Partia
   }
 }
 
-/** Creates a client directly (fixture URLs use a non-standard port, which the public create path rejects). */
-export async function createFixtureClient(name: string, websiteUrl: string): Promise<string> {
+/** Creates a website directly (fixture URLs use a non-standard port, which the public create path rejects). */
+export async function createFixtureClient(name: string, websiteUrl: string, clientId?: string): Promise<string> {
+  const owner = clientId ?? (await seedClient(`${name} Ltd`))
   return withPlatformTx(adminCtx(), async (db) => {
     const url = new URL(websiteUrl)
-    const client = await insertClient(db, { name, websiteUrl, websiteHost: url.hostname, indexingConfig: { missThreshold: 2 } })
+    const client = await insertWebsite(db, { clientId: owner, name, websiteUrl, websiteHost: url.hostname, indexingConfig: { missThreshold: 2 } })
     await ensureWebsiteSource(db, client.projectId)
     return client.projectId
   })

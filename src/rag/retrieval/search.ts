@@ -5,10 +5,13 @@ import { embeddingProviderFor, ProviderUnavailableError } from '../ai/registry'
 import { estimateTokens } from '../chunking/chunker'
 import { appendAudit } from '../db/repositories/audit'
 import { getSpace, recordUsage } from '../db/repositories/chunks'
-import { getOwnClient, type Client } from '../db/repositories/clients'
-import { addUsage, getUsageCounter, insertSearchLog, markSoftAlert } from '../db/repositories/search'
-import { withProjectTx } from '../db/tx'
+import { addClientUsage, getClientUsage, getOwnClient, markClientSoftAlert, type Client } from '../db/repositories/clients'
+import { canServe, getOwnWebsite, isBeingDeleted, type Website } from '../db/repositories/websites'
+import { addUsage, currentPeriod, getUsageCounter, insertSearchLog, markSoftAlert } from '../db/repositories/search'
+import { ensureClientScope, withProjectTx } from '../db/tx'
+import { chatModelAllowed } from '../domain/limits'
 import { ApiError } from '../http/errors'
+import { consumeRateLimit } from '../http/rateLimit'
 import { log } from '../logging/logger'
 import type { ProjectContext } from '../tenancy/context'
 import { finaliseAnswer, NO_ANSWER, type Citation } from './answer'
@@ -55,31 +58,70 @@ function unavailable(retryAfterSeconds?: number): ApiError {
   )
 }
 
-async function checkQuota(ctx: ProjectContext, client: Client): Promise<void> {
-  if (client.quotaMonthlyRequests === null && client.quotaMonthlyTokens === null) return
-  const usage = await withProjectTx(ctx, (db) => getUsageCounter(db))
-  if ((client.quotaMonthlyRequests !== null && usage.requests >= client.quotaMonthlyRequests) || (client.quotaMonthlyTokens !== null && usage.tokens >= client.quotaMonthlyTokens)) {
-    throw new ApiError('quota_exceeded', 'The monthly search quota for this site has been reached.')
+const QUOTA_MESSAGE = 'The monthly search quota for this site has been reached.'
+
+/**
+ * Monthly quotas: the website's own (v1) and its client's, summed over all the client's websites (PLAN_V2 §13).
+ * Over the client's quota, the plan either refuses (`reject`) or keeps serving a few searches a minute (`throttle`).
+ */
+async function checkQuota(ctx: ProjectContext, website: Website, owner: Client): Promise<void> {
+  const { siteUsage, clientUsage } = await withProjectTx(ctx, async (db) => {
+    await ensureClientScope(db)
+    return { siteUsage: await getUsageCounter(db), clientUsage: await getClientUsage(db, owner.clientId, currentPeriod()) }
+  })
+  if (
+    (website.quotaMonthlyRequests !== null && siteUsage.requests >= website.quotaMonthlyRequests) ||
+    (website.quotaMonthlyTokens !== null && siteUsage.tokens >= website.quotaMonthlyTokens)
+  ) {
+    throw new ApiError('quota_exceeded', QUOTA_MESSAGE)
   }
+  const { limits } = owner
+  const over = (limits.monthlySearches !== null && clientUsage.searches >= limits.monthlySearches) || (limits.monthlyTokens !== null && clientUsage.tokens >= limits.monthlyTokens)
+  if (!over) return
+  if (limits.overQuota === 'throttle') {
+    const rl = await consumeRateLimit(`client:${owner.clientId}:throttle`, limits.throttlePerMinute, 60)
+    if (rl.allowed) return
+    throw new ApiError('quota_exceeded', QUOTA_MESSAGE, undefined, { 'retry-after': String(rl.retryAfterSeconds) })
+  }
+  throw new ApiError('quota_exceeded', QUOTA_MESSAGE)
 }
 
-/** Counts usage, and alerts administrators (audit log + warning) the first time a client crosses its soft limit. */
-async function meter(ctx: ProjectContext, client: Client, tokens: number, countRequest: boolean): Promise<void> {
+/**
+ * Counts usage for the website and its client, and alerts administrators (audit log + warning) the first time in a
+ * month that either crosses its soft limit.
+ */
+async function meter(ctx: ProjectContext, website: Website, owner: Client, tokens: number, countRequest: boolean): Promise<void> {
   await withProjectTx(ctx, async (db) => {
     const after = await addUsage(db, countRequest ? 1 : 0, tokens)
     const share = Math.max(
-      client.quotaMonthlyRequests ? after.requests / client.quotaMonthlyRequests : 0,
-      client.quotaMonthlyTokens ? after.tokens / client.quotaMonthlyTokens : 0,
+      website.quotaMonthlyRequests ? after.requests / website.quotaMonthlyRequests : 0,
+      website.quotaMonthlyTokens ? after.tokens / website.quotaMonthlyTokens : 0,
     )
-    if (share * 100 >= client.quotaSoftPct && !after.softAlertedAt && (await markSoftAlert(db))) {
+    if (share * 100 >= website.quotaSoftPct && !after.softAlertedAt && (await markSoftAlert(db))) {
       await appendAudit(db, { actorType: 'system', actorId: 'quota' }, ctx.meta, {
         action: 'quota.soft_limit',
-        targetType: 'client',
-        targetId: client.projectId,
-        projectId: client.projectId,
-        details: { requests: after.requests, tokens: after.tokens, softPct: client.quotaSoftPct },
+        targetType: 'website',
+        targetId: website.projectId,
+        projectId: website.projectId,
+        details: { requests: after.requests, tokens: after.tokens, softPct: website.quotaSoftPct },
       })
-      log.warn('client passed its soft quota', { projectId: client.projectId, requests: after.requests, tokens: after.tokens })
+      log.warn('website passed its soft quota', { projectId: website.projectId, requests: after.requests, tokens: after.tokens })
+    }
+
+    await ensureClientScope(db)
+    const period = currentPeriod()
+    const mine = await addClientUsage(db, owner.clientId, period, countRequest ? 1 : 0, tokens)
+    const { limits } = owner
+    const clientShare = Math.max(limits.monthlySearches ? mine.searches / limits.monthlySearches : 0, limits.monthlyTokens ? mine.tokens / limits.monthlyTokens : 0)
+    if (clientShare * 100 >= limits.softAlertPct && !mine.softAlertedAt && (await markClientSoftAlert(db, owner.clientId, period))) {
+      await appendAudit(db, { actorType: 'system', actorId: 'quota' }, ctx.meta, {
+        action: 'quota.client_soft_limit',
+        targetType: 'client',
+        targetId: owner.clientId,
+        projectId: website.projectId,
+        details: { searches: mine.searches, tokens: mine.tokens, softPct: limits.softAlertPct },
+      })
+      log.warn('client passed its soft quota', { clientId: owner.clientId, searches: mine.searches, tokens: mine.tokens })
     }
   })
 }
@@ -98,7 +140,7 @@ export type Retrieval = {
  * within the provider budget, run hybrid retrieval in one project-filtered statement, then dedupe, cap per document
  * and apply the client's similarity threshold (none until calibrated).
  */
-export async function retrieveForQuery(ctx: ProjectContext, client: Client, query: string): Promise<Retrieval> {
+export async function retrieveForQuery(ctx: ProjectContext, client: Website, query: string): Promise<Retrieval> {
   const space = await withProjectTx(ctx, (db) => getSpace(db, client.activeEmbeddingSpace))
   if (!space) throw unavailable()
   const embedder = embeddingProviderFor(space)
@@ -122,9 +164,11 @@ export async function retrieveForQuery(ctx: ProjectContext, client: Client, quer
 export async function runSearch(ctx: ProjectContext, rawQuery: string, o: SearchOptions): Promise<SearchResult> {
   const started = Date.now()
   const query = cleanQuery(rawQuery)
-  const client = await withProjectTx(ctx, (db) => getOwnClient(db))
-  if (!client || client.status !== 'active') throw new ApiError('client_inactive', 'This site is not active.')
-  if (o.channel === 'api') await checkQuota(ctx, client)
+  const { client, owner } = await withProjectTx(ctx, async (db) => ({ client: await getOwnWebsite(db), owner: await getOwnClient(db) }))
+  // Public searches need both the website and its client active; the admin playground works on any website that
+  // isn't being deleted, so a pending client's index can be tried before launch.
+  if (!client || !owner || (o.channel === 'api' ? !canServe(client) : isBeingDeleted(client))) throw new ApiError('client_inactive', 'This site is not active.')
+  if (o.channel === 'api') await checkQuota(ctx, client, owner)
 
   let selected: RetrievedChunk[] = []
   let chat: ChatResult | null = null
@@ -150,7 +194,7 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
     ).catch((err: unknown) => log.error('search log failed', { requestId: o.requestId, err }))
     // Failed searches don't count against the client's request quota; tokens already spent are still metered.
     const countRequest = o.channel === 'api' && status !== 'error'
-    if (countRequest || tokens > 0) await meter(ctx, client, tokens, countRequest)
+    if (countRequest || tokens > 0) await meter(ctx, client, owner, tokens, countRequest)
     return result
   }
 
@@ -185,7 +229,9 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
     }
 
     // 7. Generate, then validate citations and sanitise.
-    const chatProvider = chatProviderFor(client.aiConfig)
+    // A model the client's plan no longer includes falls back to the platform default.
+    const aiConfig = chatModelAllowed(owner.limits, client.aiConfig.chatModel) ? client.aiConfig : { ...client.aiConfig, chatModel: undefined }
+    const chatProvider = chatProviderFor(aiConfig)
     model = chatProvider.model
     const chatBudget = await reserveChatBudget(ctx.projectId)
     if (!chatBudget.ok) throw unavailable(chatBudget.retryAfterSeconds)

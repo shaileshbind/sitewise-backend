@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { z } from 'zod'
 
-import { getOwnClient } from '../rag/db/repositories/clients'
+import { getOwnWebsite } from '../rag/db/repositories/websites'
 import { getPool } from '../rag/db/pool'
 import { withProjectTx } from '../rag/db/tx'
 import { bestThreshold, hitRate } from '../rag/retrieval/calibration'
@@ -33,7 +33,7 @@ async function main() {
   const projectId = z.uuid().parse(arg('project'))
   const questions = questionsSchema.parse(JSON.parse(readFileSync(arg('file'), 'utf8')))
   const ctx = createProjectContext({ projectId, actor: { type: 'system', job: 'calibrate' }, scopes: ['search:read'], meta: { requestId: 'calibrate', ip: null } })
-  const client = await withProjectTx(ctx, (db) => getOwnClient(db))
+  const client = await withProjectTx(ctx, (db) => getOwnWebsite(db))
   if (!client) throw new Error('client not found')
 
   const rows = []

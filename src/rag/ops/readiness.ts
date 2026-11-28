@@ -8,7 +8,7 @@ import { log } from '../logging/logger'
 
 export type ReadinessCheck = { name: string; ok: boolean; detail?: string }
 
-const REQUIRED_TABLES = ['rag_clients', 'rag_credentials', 'rag_audit_logs', 'rag_rate_limits']
+const REQUIRED_TABLES = ['rag_clients', 'rag_plans', 'rag_websites', 'rag_credentials', 'rag_audit_logs', 'rag_rate_limits']
 
 export async function checkReadiness(): Promise<{ ok: boolean; checks: ReadinessCheck[] }> {
   const checks: ReadinessCheck[] = []

@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 
 import { EnvError, getAiEnv, getCoreEnv } from '@/rag/config/env'
-import { allowedOriginsSchema, normalizeOrigin } from '@/rag/domain/clientConfig'
+import { allowedOriginsSchema, normalizeOrigin } from '@/rag/domain/websiteConfig'
 import { clientIp } from '@/rag/http/route'
 import { redact } from '@/rag/logging/logger'
 

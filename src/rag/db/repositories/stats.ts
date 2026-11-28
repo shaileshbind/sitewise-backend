@@ -48,6 +48,7 @@ async function usage(db: PlatformDb, projectId: string | null): Promise<UsageSum
 
 export async function platformOverview(db: PlatformDb) {
   const clients = await db.query<{ status: string; n: number }>(`SELECT status, count(*)::int AS n FROM rag_clients GROUP BY status`)
+  const websites = await db.query<{ status: string; n: number }>(`SELECT status, count(*)::int AS n FROM rag_websites GROUP BY status`)
   const counts = await db.query<{
     documents: number
     indexed: number
@@ -72,10 +73,13 @@ export async function platformOverview(db: PlatformDb) {
          AND (overlap_until IS NULL OR overlap_until > now())) AS active_credentials,
       (SELECT count(*)::int FROM rag_search_logs WHERE created_at >= $1::date) AS searches`, [currentPeriod()])
   const c = counts.rows[0]!
-  const byStatus: Record<string, number> = { active: 0, inactive: 0, pending_deletion: 0 }
-  for (const r of clients.rows) byStatus[r.status] = r.n
+  const clientsByStatus: Record<string, number> = { pending: 0, active: 0, inactive: 0, suspended: 0, pending_deletion: 0 }
+  for (const r of clients.rows) clientsByStatus[r.status] = r.n
+  const websitesByStatus: Record<string, number> = { active: 0, inactive: 0, pending_deletion: 0 }
+  for (const r of websites.rows) websitesByStatus[r.status] = r.n
   return {
-    clients: { ...byStatus, total: clients.rows.reduce((s, r) => s + r.n, 0) },
+    clients: { ...clientsByStatus, total: clients.rows.reduce((s, r) => s + r.n, 0) },
+    websites: { ...websitesByStatus, total: websites.rows.reduce((s, r) => s + r.n, 0) },
     documents: { total: c.documents, indexed: c.indexed, pending: c.pending, failed: c.failed_documents },
     chunks: c.chunks,
     activeCrawls: c.active_crawls,
@@ -86,8 +90,8 @@ export async function platformOverview(db: PlatformDb) {
   }
 }
 
-/** One client's usage this month against its quotas. */
-export async function clientUsage(db: PlatformDb, projectId: string) {
+/** One website's usage this month against its own quotas. */
+export async function websiteUsage(db: PlatformDb, projectId: string) {
   const counter = await db.query<{ requests: number; tokens: string; soft_alerted_at: Date | null }>(
     `SELECT requests, tokens::text, soft_alerted_at FROM rag_usage_counters WHERE project_id = $1 AND period = $2`,
     [projectId, currentPeriod()],

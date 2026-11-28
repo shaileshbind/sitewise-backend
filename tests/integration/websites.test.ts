@@ -1,19 +1,19 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 
 import {
-  changeClientStatus,
-  createClient,
-  purgeDeletedClients,
-  restoreDeletedClient,
-  softDeleteClient,
-  updateClientDetails,
-} from '@/rag/clients/service'
-import { listClients } from '@/rag/db/repositories/clients'
+  changeWebsiteStatus,
+  createWebsite,
+  purgeDeletedWebsites,
+  restoreDeletedWebsite,
+  softDeleteWebsite,
+  updateWebsiteDetails,
+} from '@/rag/websites/service'
+import { listWebsites } from '@/rag/db/repositories/websites'
 import { withPlatformTx } from '@/rag/db/tx'
 import { ApiError } from '@/rag/http/errors'
 import type { Resolver } from '@/rag/net/websiteUrl'
 
-import { adminCtx, publicResolver, rawAs, resetSchema, systemCtx } from './helpers'
+import { adminCtx, publicResolver, rawAs, resetSchema, systemCtx, seedClient } from './helpers'
 
 const privateResolver: Resolver = async () => ['10.0.0.5']
 
@@ -21,7 +21,7 @@ beforeEach(resetSchema)
 
 describe('create', () => {
   it('normalises the URL, creates a public project ID and a first secret key', async () => {
-    const { client, credential } = await createClient(adminCtx(), { name: 'Acme', websiteUrl: 'HTTPS://Acme.Example/#top' }, publicResolver)
+    const { website: client, credential } = await createWebsite(adminCtx(), await seedClient(), { name: 'Acme', websiteUrl: 'HTTPS://Acme.Example/#top' }, publicResolver)
     expect(client.websiteUrl).toBe('https://acme.example/')
     expect(client.projectId).toMatch(/^[0-9a-f-]{36}$/)
     expect(client.status).toBe('active')
@@ -30,69 +30,69 @@ describe('create', () => {
   })
 
   it('rejects a website that resolves to a private address', async () => {
-    await expect(createClient(adminCtx(), { name: 'Evil', websiteUrl: 'https://evil.example' }, privateResolver)).rejects.toMatchObject({
+    await expect(createWebsite(adminCtx(), await seedClient(), { name: 'Evil', websiteUrl: 'https://evil.example' }, privateResolver)).rejects.toMatchObject({
       code: 'invalid_request',
     })
-    expect((await withPlatformTx(adminCtx(), (db) => listClients(db, { limit: 10, offset: 0 }))).total).toBe(0)
+    expect((await withPlatformTx(adminCtx(), (db) => listWebsites(db, { limit: 10, offset: 0 }))).total).toBe(0)
   })
 
   it('allows one live client per website, and frees the URL after deletion', async () => {
-    await createClient(adminCtx(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
-    await expect(createClient(adminCtx(), { name: 'Copy', websiteUrl: 'https://ACME.example/' }, publicResolver)).rejects.toMatchObject({ code: 'conflict' })
+    await createWebsite(adminCtx(), await seedClient(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
+    await expect(createWebsite(adminCtx(), await seedClient(), { name: 'Copy', websiteUrl: 'https://ACME.example/' }, publicResolver)).rejects.toMatchObject({ code: 'conflict' })
   })
 })
 
 describe('update and status', () => {
   it('re-validates a changed website URL', async () => {
-    const { client } = await createClient(adminCtx(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
-    await expect(updateClientDetails(adminCtx(), client.projectId, { websiteUrl: 'http://169.254.169.254/' }, publicResolver)).rejects.toBeInstanceOf(ApiError)
-    const updated = await updateClientDetails(adminCtx(), client.projectId, { name: 'Acme Ltd', aiConfig: { temperature: 0.2 } }, publicResolver)
+    const { website: client } = await createWebsite(adminCtx(), await seedClient(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
+    await expect(updateWebsiteDetails(adminCtx(), client.projectId, { websiteUrl: 'http://169.254.169.254/' }, publicResolver)).rejects.toBeInstanceOf(ApiError)
+    const updated = await updateWebsiteDetails(adminCtx(), client.projectId, { name: 'Acme Ltd', aiConfig: { temperature: 0.2 } }, publicResolver)
     expect(updated).toMatchObject({ name: 'Acme Ltd', aiConfig: { temperature: 0.2 } })
   })
 
   it('audits status changes', async () => {
-    const { client } = await createClient(adminCtx(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
-    await changeClientStatus(adminCtx(), client.projectId, 'inactive')
-    await changeClientStatus(adminCtx(), client.projectId, 'active')
+    const { website: client } = await createWebsite(adminCtx(), await seedClient(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
+    await changeWebsiteStatus(adminCtx(), client.projectId, 'inactive')
+    await changeWebsiteStatus(adminCtx(), client.projectId, 'active')
     const rows = await rawAs<{ action: string; actor_id: string }>(
       { scope: 'platform' },
-      `SELECT action, actor_id FROM rag_audit_logs WHERE project_id = $1 AND action LIKE 'client.%' ORDER BY id`,
+      `SELECT action, actor_id FROM rag_audit_logs WHERE project_id = $1 AND action LIKE 'website.%' ORDER BY id`,
       [client.projectId],
     )
     expect(rows).toEqual([
-      { action: 'client.create', actor_id: '1' },
-      { action: 'client.deactivate', actor_id: '1' },
-      { action: 'client.activate', actor_id: '1' },
+      { action: 'website.create', actor_id: '1' },
+      { action: 'website.deactivate', actor_id: '1' },
+      { action: 'website.activate', actor_id: '1' },
     ])
   })
 })
 
 describe('two-step delete', () => {
   it('requires the exact client name as confirmation', async () => {
-    const { client } = await createClient(adminCtx(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
-    await expect(softDeleteClient(adminCtx(), client.projectId, { confirmName: 'acme', graceDays: 7 })).rejects.toMatchObject({ code: 'invalid_request' })
+    const { website: client } = await createWebsite(adminCtx(), await seedClient(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
+    await expect(softDeleteWebsite(adminCtx(), client.projectId, { confirmName: 'acme', graceDays: 7 })).rejects.toMatchObject({ code: 'invalid_request' })
   })
 
   it('keeps data during the grace period and can be restored', async () => {
-    const { client } = await createClient(adminCtx(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
-    const deleted = await softDeleteClient(adminCtx(), client.projectId, { confirmName: 'Acme', graceDays: 7 })
+    const { website: client } = await createWebsite(adminCtx(), await seedClient(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
+    const deleted = await softDeleteWebsite(adminCtx(), client.projectId, { confirmName: 'Acme', graceDays: 7 })
     expect(deleted.status).toBe('pending_deletion')
-    expect(await purgeDeletedClients(systemCtx())).toEqual([])
-    const restored = await restoreDeletedClient(adminCtx(), client.projectId)
+    expect(await purgeDeletedWebsites(systemCtx())).toEqual([])
+    const restored = await restoreDeletedWebsite(adminCtx(), client.projectId)
     expect(restored.status).toBe('active')
   })
 
   it('restore fails if another client has taken the website meanwhile', async () => {
-    const { client } = await createClient(adminCtx(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
-    await softDeleteClient(adminCtx(), client.projectId, { confirmName: 'Acme', graceDays: 7 })
-    await createClient(adminCtx(), { name: 'New Acme', websiteUrl: 'https://acme.example' }, publicResolver)
-    await expect(restoreDeletedClient(adminCtx(), client.projectId)).rejects.toMatchObject({ code: 'conflict' })
+    const { website: client } = await createWebsite(adminCtx(), await seedClient(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
+    await softDeleteWebsite(adminCtx(), client.projectId, { confirmName: 'Acme', graceDays: 7 })
+    await createWebsite(adminCtx(), await seedClient(), { name: 'New Acme', websiteUrl: 'https://acme.example' }, publicResolver)
+    await expect(restoreDeletedWebsite(adminCtx(), client.projectId)).rejects.toMatchObject({ code: 'conflict' })
   })
 
   it('purges after the grace period', async () => {
-    const { client } = await createClient(adminCtx(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
-    await softDeleteClient(adminCtx(), client.projectId, { confirmName: 'Acme', graceDays: 0 })
-    const purged = await purgeDeletedClients(systemCtx())
+    const { website: client } = await createWebsite(adminCtx(), await seedClient(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
+    await softDeleteWebsite(adminCtx(), client.projectId, { confirmName: 'Acme', graceDays: 0 })
+    const purged = await purgeDeletedWebsites(systemCtx())
     expect(purged).toEqual([
       {
         projectId: client.projectId,
@@ -111,10 +111,10 @@ describe('two-step delete', () => {
           rag_usage_counters: 0,
           rag_usage_events: 0,
           rag_credentials: 1,
-          rag_clients: 1,
+          rag_websites: 1,
         },
       },
     ])
-    expect(await purgeDeletedClients(systemCtx())).toEqual([])
+    expect(await purgeDeletedWebsites(systemCtx())).toEqual([])
   })
 })

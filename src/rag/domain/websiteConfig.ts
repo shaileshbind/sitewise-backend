@@ -1,7 +1,7 @@
 import { z } from 'zod'
 
 /**
- * Per-client configuration stored as JSON on rag_clients. Administrators set these; clients cannot. Every read from
+ * Per-client configuration stored as JSON on rag_websites. Administrators set these; clients cannot. Every read from
  * the database goes through the same schemas, so a malformed row is caught instead of trusted.
  */
 

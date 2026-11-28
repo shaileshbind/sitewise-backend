@@ -55,3 +55,16 @@ export function withPlatformTx<T>(ctx: AdminContext, fn: (db: PlatformDb) => Pro
 export function withAuthTx<T>(fn: (db: AuthDb) => Promise<T>): Promise<T> {
   return inTransaction({ scope: 'auth' }, (q) => fn({ ...q, scope: 'auth' }))
 }
+
+/**
+ * Opens the context website's own client-level rows (its client, the client's quota counters) for the rest of this
+ * transaction by setting app.client_id. The value is read from the website's row, which row-level security already
+ * restricts to the context project, so no request can choose it (ADR-044). Returns the client ID, or null.
+ */
+export async function ensureClientScope(db: ProjectDb): Promise<string | null> {
+  const { rows } = await db.query<{ client_id: string }>(
+    `SELECT set_config('app.client_id', client_id::text, true) AS client_id FROM rag_websites WHERE project_id = $1`,
+    [db.ctx.projectId],
+  )
+  return rows[0]?.client_id ?? null
+}

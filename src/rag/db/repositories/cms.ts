@@ -102,19 +102,20 @@ export async function deleteCmsSourceRow(db: PlatformDb, sourceId: string): Prom
   await db.query(`DELETE FROM rag_content_sources WHERE id = $1 AND kind = 'payload_remote'`, [sourceId])
 }
 
-export type WebhookSource = { id: string; projectId: string; enabled: boolean; secretEnc: Buffer | null; secretKv: number | null; clientActive: boolean; config: unknown }
+export type WebhookSource = { id: string; projectId: string; enabled: boolean; secretEnc: Buffer | null; secretKv: number | null; indexable: boolean; config: unknown }
 
 /** Pre-authentication lookup for the webhook (scope 'auth', read only). */
 export async function findSourceForWebhook(db: AuthDb, publicId: string): Promise<WebhookSource | null> {
-  const { rows } = await db.query<{ id: string; project_id: string; enabled: boolean; webhook_secret_enc: Buffer | null; webhook_secret_kv: number | null; status: string; config: unknown }>(
-    `SELECT s.id::text, s.project_id, s.enabled, s.webhook_secret_enc, s.webhook_secret_kv, c.status, s.config
-     FROM rag_content_sources s JOIN rag_clients c ON c.project_id = s.project_id
+  const { rows } = await db.query<{ id: string; project_id: string; enabled: boolean; webhook_secret_enc: Buffer | null; webhook_secret_kv: number | null; indexable: boolean; config: unknown }>(
+    `SELECT s.id::text, s.project_id, s.enabled, s.webhook_secret_enc, s.webhook_secret_kv,
+            (w.status = 'active' AND k.status IN ('active', 'pending')) AS indexable, s.config
+     FROM rag_content_sources s JOIN rag_websites w ON w.project_id = s.project_id JOIN rag_clients k ON k.client_id = w.client_id
      WHERE s.public_id = $1 AND s.kind = 'payload_remote'`,
     [publicId],
   )
   const r = rows[0]
   return r
-    ? { id: r.id, projectId: r.project_id, enabled: r.enabled, secretEnc: r.webhook_secret_enc, secretKv: r.webhook_secret_kv, clientActive: r.status === 'active', config: r.config }
+    ? { id: r.id, projectId: r.project_id, enabled: r.enabled, secretEnc: r.webhook_secret_enc, secretKv: r.webhook_secret_kv, indexable: r.indexable, config: r.config }
     : null
 }
 

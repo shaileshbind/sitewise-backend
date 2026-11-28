@@ -4,7 +4,7 @@ import { getCoreEnv } from '../config/env'
 import { open as openSealed, seal } from '../crypto/aead'
 import { getKeyRing } from '../crypto/keys'
 import { audit } from '../db/repositories/audit'
-import { getClient, type Client } from '../db/repositories/clients'
+import { canIndex, getWebsite, type Website } from '../db/repositories/websites'
 import {
   countCmsDocuments,
   deleteCmsSourceRow,
@@ -71,16 +71,16 @@ async function view(db: PlatformDb, source: CmsSourceRow): Promise<CmsSourceView
   }
 }
 
-async function requireClient(db: PlatformDb, projectId: string): Promise<Client> {
-  const client = await getClient(db, projectId, { forUpdate: true })
-  if (!client) throw new ApiError('not_found', 'Client not found')
-  if (client.status === 'pending_deletion') throw new ApiError('conflict', 'Client is scheduled for deletion')
+async function requireWebsite(db: PlatformDb, projectId: string): Promise<Website> {
+  const client = await getWebsite(db, projectId, { forUpdate: true })
+  if (!client) throw new ApiError('not_found', 'Website not found')
+  if (client.status === 'pending_deletion') throw new ApiError('conflict', 'Website is scheduled for deletion')
   return client
 }
 
 export async function getCmsSourceView(admin: AdminContext, projectId: string): Promise<CmsSourceView | null> {
   return withPlatformTx(admin, async (db) => {
-    if (!(await getClient(db, projectId))) throw new ApiError('not_found', 'Client not found')
+    if (!(await getWebsite(db, projectId))) throw new ApiError('not_found', 'Website not found')
     const source = await getCmsSource(db, projectId)
     return source ? view(db, source) : null
   })
@@ -102,7 +102,7 @@ export async function configureCmsSource(
   const config: CmsConfig = { ...input.config, baseUrl: base.url.replace(/\/+$/, '') }
 
   return withPlatformTx(admin, async (db) => {
-    const client = await requireClient(db, projectId)
+    const client = await requireWebsite(db, projectId)
     const problems = checkUrlPatterns(config, { host: client.websiteHost, includeSubdomains: client.includeSubdomains })
     if (problems.length) throw new ApiError('invalid_request', 'URL patterns must point at the client website', problems.map((message) => ({ path: 'config.collections', message })))
 
@@ -128,9 +128,9 @@ export async function configureCmsSource(
 
 export async function rotateWebhookSecret(admin: AdminContext, projectId: string): Promise<string> {
   return withPlatformTx(admin, async (db) => {
-    await requireClient(db, projectId)
+    await requireWebsite(db, projectId)
     const source = await getCmsSource(db, projectId, { forUpdate: true })
-    if (!source) throw new ApiError('not_found', 'No CMS is connected for this client')
+    if (!source) throw new ApiError('not_found', 'No CMS is connected for this website')
     const secret = generateWebhookSecret()
     await setWebhookSecret(db, source.id, sealFor(projectId, 'webhook_secret_enc', secret))
     await audit(db, { action: 'cms.webhook_secret_rotate', targetType: 'cms_source', targetId: source.publicId, projectId })
@@ -140,10 +140,10 @@ export async function rotateWebhookSecret(admin: AdminContext, projectId: string
 
 export async function startCmsSync(admin: AdminContext, projectId: string): Promise<CmsRun> {
   return withPlatformTx(admin, async (db) => {
-    const client = await requireClient(db, projectId)
-    if (client.status !== 'active') throw new ApiError('conflict', 'Only an active client can be indexed')
+    const client = await requireWebsite(db, projectId)
+    if (!canIndex(client)) throw new ApiError('conflict', 'Only an active website of an active or pending client can be indexed')
     const source = await getCmsSource(db, projectId)
-    if (!source) throw new ApiError('not_found', 'No CMS is connected for this client')
+    if (!source) throw new ApiError('not_found', 'No CMS is connected for this website')
     if (!source.enabled) throw new ApiError('conflict', 'The CMS connection is disabled')
     const config = cmsConfigSchema.parse(source.config)
     try {
@@ -157,7 +157,7 @@ export async function startCmsSync(admin: AdminContext, projectId: string): Prom
       await audit(db, { action: 'cms.backfill', targetType: 'cms_run', targetId: run.id, projectId })
       return run
     } catch (err) {
-      if ((err as { code?: string }).code === '23505') throw new ApiError('conflict', 'A CMS sync is already running for this client')
+      if ((err as { code?: string }).code === '23505') throw new ApiError('conflict', 'A CMS sync is already running for this website')
       throw err
     }
   })
@@ -165,7 +165,7 @@ export async function startCmsSync(admin: AdminContext, projectId: string): Prom
 
 export async function listCmsSyncRuns(admin: AdminContext, projectId: string): Promise<CmsRun[]> {
   return withPlatformTx(admin, async (db) => {
-    if (!(await getClient(db, projectId))) throw new ApiError('not_found', 'Client not found')
+    if (!(await getWebsite(db, projectId))) throw new ApiError('not_found', 'Website not found')
     return listCmsRuns(db, projectId, 20)
   })
 }
@@ -173,9 +173,9 @@ export async function listCmsSyncRuns(admin: AdminContext, projectId: string): P
 /** Disconnect: CMS documents leave search, crawled copies they superseded come back, runs and secrets are deleted. */
 export async function disconnectCmsSource(admin: AdminContext, projectId: string): Promise<{ removedDocuments: number }> {
   return withPlatformTx(admin, async (db) => {
-    await requireClient(db, projectId)
+    await requireWebsite(db, projectId)
     const source = await getCmsSource(db, projectId, { forUpdate: true })
-    if (!source) throw new ApiError('not_found', 'No CMS is connected for this client')
+    if (!source) throw new ApiError('not_found', 'No CMS is connected for this website')
     const removed = await removeAllCmsDocuments(db, projectId, source.id)
     await deleteCmsSourceRow(db, source.id)
     await audit(db, { action: 'cms.disconnect', targetType: 'cms_source', targetId: source.publicId, projectId, details: { removedDocuments: removed } })
@@ -197,10 +197,10 @@ export type CollectionTest = {
  */
 export async function testCmsSource(admin: AdminContext, projectId: string, net: NetDeps = {}): Promise<CollectionTest[]> {
   const { client, source } = await withPlatformTx(admin, async (db) => {
-    const c = await getClient(db, projectId)
-    if (!c) throw new ApiError('not_found', 'Client not found')
+    const c = await getWebsite(db, projectId)
+    if (!c) throw new ApiError('not_found', 'Website not found')
     const s = await getCmsSource(db, projectId)
-    if (!s?.tokenEnc || s.tokenKv === null) throw new ApiError('not_found', 'No CMS is connected for this client')
+    if (!s?.tokenEnc || s.tokenKv === null) throw new ApiError('not_found', 'No CMS is connected for this website')
     return { client: c, source: s }
   })
   const config = cmsConfigSchema.parse(source.config)

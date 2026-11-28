@@ -4,6 +4,7 @@ import * as migration_20261124_150000_rag_crawl from './20261124_150000_rag_craw
 import * as migration_20261124_170000_rag_cms from './20261124_170000_rag_cms';
 import * as migration_20261124_190000_rag_index from './20261124_190000_rag_index';
 import * as migration_20261125_090000_rag_search from './20261125_090000_rag_search';
+import * as migration_20261128_120000_rag_v2_clients from './20261128_120000_rag_v2_clients';
 
 export const migrations = [
   {
@@ -35,5 +36,10 @@ export const migrations = [
     up: migration_20261125_090000_rag_search.up,
     down: migration_20261125_090000_rag_search.down,
     name: '20261125_090000_rag_search'
+  },
+  {
+    up: migration_20261128_120000_rag_v2_clients.up,
+    down: migration_20261128_120000_rag_v2_clients.down,
+    name: '20261128_120000_rag_v2_clients'
   },
 ];

@@ -82,9 +82,9 @@ export async function acceptWebhook(
   return withProjectTx(ctx, async (db) => {
     // Replay protection: each signature is accepted once.
     if (!(await recordNonce(db, source.id, check.nonce))) throw refuse()
-    // Accepted but dropped: disabled source, inactive client, or a collection this client doesn't index.
+    // Accepted but dropped: disabled source, website or client not indexable, or a collection this client doesn't index.
     const config = cmsConfigSchema.safeParse(source.config)
-    if (!source.enabled || !source.clientActive || !config.success || !config.data.collections.some((c) => c.slug === body.collection)) return 'ignored'
+    if (!source.enabled || !source.indexable || !config.success || !config.data.collections.some((c) => c.slug === body.collection)) return 'ignored'
     await enqueueSyncRequest(db, source.id, body.collection, body.id)
     return 'queued'
   })

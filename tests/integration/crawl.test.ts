@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
-import { changeClientStatus, purgeDeletedClients, softDeleteClient } from '@/rag/clients/service'
+import { changeWebsiteStatus, purgeDeletedWebsites, softDeleteWebsite } from '@/rag/websites/service'
 import { cancelCrawl, pauseCrawl, resumeCrawl, retryFailedUrls } from '@/rag/crawler/service'
 import { handleCrawlPage } from '@/rag/crawler/worker'
 import { getCrawlJobAdmin } from '@/rag/db/repositories/crawl'
@@ -79,7 +79,7 @@ describe('initial crawl', () => {
   })
 
   it('respects the page cap', async () => {
-    await rawAs({ scope: 'platform' }, `UPDATE rag_clients SET indexing_config = indexing_config || '{"maxPages": 3}' WHERE project_id = $1`, [A])
+    await rawAs({ scope: 'platform' }, `UPDATE rag_websites SET indexing_config = indexing_config || '{"maxPages": 3}' WHERE project_id = $1`, [A])
     const id = await crawl(A)
     await drain(queue, fixtureDeps(fx, queue))
     const j = (await job(id))!
@@ -195,12 +195,12 @@ describe('job controls', () => {
   it('deactivating the client pauses its crawl; deleting it cancels it', async () => {
     const id = await crawl(A)
     await drain(queue, fixtureDeps(fx, queue), { stopAfterPages: 1 })
-    await changeClientStatus(adminCtx(), A, 'inactive')
+    await changeWebsiteStatus(adminCtx(), A, 'inactive')
     await drain(queue, fixtureDeps(fx, queue))
     expect((await job(id))!.state).toBe('paused')
 
-    await changeClientStatus(adminCtx(), A, 'active')
-    await softDeleteClient(adminCtx(), A, { confirmName: 'Acme', graceDays: 7 })
+    await changeWebsiteStatus(adminCtx(), A, 'active')
+    await softDeleteWebsite(adminCtx(), A, { confirmName: 'Acme', graceDays: 7 })
     expect((await job(id))!.state).toBe('cancelled')
     await expect(withPlatformTx(adminCtx(), (db) => resumeCrawl(db, id))).rejects.toMatchObject({ code: 'conflict' })
   })
@@ -235,8 +235,8 @@ describe('isolation between clients', () => {
     await crawl(A)
     await crawl(B)
     await drain(queue, fixtureDeps(fx, queue))
-    await softDeleteClient(adminCtx(), A, { confirmName: 'Acme', graceDays: 0 })
-    const purged = await purgeDeletedClients(systemCtx())
+    await softDeleteWebsite(adminCtx(), A, { confirmName: 'Acme', graceDays: 0 })
+    const purged = await purgeDeletedWebsites(systemCtx())
     expect(purged[0]!.deleted.rag_documents).toBe(5)
     for (const table of ['rag_documents', 'rag_crawl_urls', 'rag_crawl_jobs', 'rag_content_sources']) {
       const left = await rawAs<{ n: number }>({ scope: 'platform' }, `SELECT count(*)::int AS n FROM ${table} WHERE project_id = $1`, [A])

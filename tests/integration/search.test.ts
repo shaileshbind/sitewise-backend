@@ -6,7 +6,7 @@ import { OPTIONS, POST } from '@/app/api/v1/search/route'
 import { clearChatProviders, registerChatProvider, type ChatProvider, type ChatRequest } from '@/rag/ai/chat'
 import { createFakeEmbedder } from '@/rag/ai/fake'
 import { clearEmbeddingProviders, registerEmbeddingProvider } from '@/rag/ai/registry'
-import { setAllowedOrigins, updateClientDetails } from '@/rag/clients/service'
+import { setAllowedOrigins, updateWebsiteDetails } from '@/rag/websites/service'
 import { issueCredential, revoke } from '@/rag/credentials/service'
 import { getPool } from '@/rag/db/pool'
 import { ensureWebsiteSource } from '@/rag/db/repositories/crawl'
@@ -19,8 +19,8 @@ import { runRetention } from '@/rag/jobs/maintenance'
 import { createProjectContext } from '@/rag/tenancy/context'
 
 import { drain, MemoryQueue } from './crawlHarness'
-import { adminCtx, projectCtx, publicResolver, rawAs, resetSchema } from './helpers'
-import { createClient } from '@/rag/clients/service'
+import { adminCtx, projectCtx, publicResolver, rawAs, resetSchema, seedClient } from './helpers'
+import { createWebsite } from '@/rag/websites/service'
 
 /**
  * The whole search path through the real route handler: key → project → embed → hybrid SQL → context → model →
@@ -101,10 +101,10 @@ beforeEach(async () => {
   registerEmbeddingProvider('gemini', (space) => createFakeEmbedder({ dimensions: space.dimensions, model: space.model }))
   registerChatProvider('gemini', () => faithfulModel)
 
-  const a = await createClient(adminCtx(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
-  const b = await createClient(adminCtx(), { name: 'Beta', websiteUrl: 'https://beta.example' }, publicResolver)
-  A = a.client.projectId
-  B = b.client.projectId
+  const a = await createWebsite(adminCtx(), await seedClient(), { name: 'Acme', websiteUrl: 'https://acme.example' }, publicResolver)
+  const b = await createWebsite(adminCtx(), await seedClient(), { name: 'Beta', websiteUrl: 'https://beta.example' }, publicResolver)
+  A = a.website.projectId
+  B = b.website.projectId
   aSecret = a.credential.token
   aSecretId = a.credential.credential.id
   bSecret = b.credential.token
@@ -165,7 +165,7 @@ describe('no-answer behaviour', () => {
   })
 
   it('below the calibrated threshold, it answers "not enough information" without calling the model', async () => {
-    await updateClientDetails(adminCtx(), A, { retrievalConfig: { similarityThreshold: 0.999 } }, publicResolver)
+    await updateWebsiteDetails(adminCtx(), A, { retrievalConfig: { similarityThreshold: 0.999 } }, publicResolver)
     const r = await search(aSecret, 'How long does standard shipping take?')
     expect(r.body).toMatchObject({ answer: NO_ANSWER, grounded: false })
     expect(prompts).toHaveLength(0)
@@ -233,7 +233,7 @@ describe('request limits', () => {
   })
 
   it('enforces the monthly quota and alerts once at the soft limit', async () => {
-    await rawAs({ scope: 'platform' }, `UPDATE rag_clients SET quota_monthly_requests = 2, quota_soft_pct = 50 WHERE project_id = $1`, [A])
+    await rawAs({ scope: 'platform' }, `UPDATE rag_websites SET quota_monthly_requests = 2, quota_soft_pct = 50 WHERE project_id = $1`, [A])
     expect((await search(aSecret, 'How long does standard shipping take?')).status).toBe(200)
     expect((await search(aSecret, 'How long does standard shipping take?')).status).toBe(200)
     const third = await search(aSecret, 'How long does standard shipping take?')
@@ -296,7 +296,7 @@ describe('logging and privacy', () => {
     expect(row).toMatchObject({ query_redacted: 'How long does standard shipping take to [email]?', answer: null, status: 'answered', grounded: true, channel: 'api', credential_id: aSecretId })
     expect(row!.retrieved.length).toBeGreaterThan(0)
 
-    await updateClientDetails(adminCtx(), A, { storeAnswers: true }, publicResolver)
+    await updateWebsiteDetails(adminCtx(), A, { storeAnswers: true }, publicResolver)
     await search(aSecret, 'How long does standard shipping take?')
     const stored = await rawAs<{ answer: string | null }>({ scope: 'platform' }, 'SELECT answer FROM rag_search_logs WHERE project_id = $1 ORDER BY id DESC LIMIT 1', [A])
     expect(stored[0]!.answer).toContain('3 business days')
@@ -332,5 +332,52 @@ describe('retrieval SQL', () => {
     expect(text).toMatch(/rag_chunk_vectors_s1[\s\S]*project_id = /)
     expect(text).toMatch(/rag_document_chunks[\s\S]*project_id = /)
     expect(text).not.toMatch(new RegExp(B))
+  })
+})
+
+describe('client-level status and quotas (v2)', () => {
+  const clientOf = async (projectId: string) =>
+    (await rawAs<{ client_id: string }>({ scope: 'platform' }, 'SELECT client_id FROM rag_websites WHERE project_id = $1', [projectId]))[0]!.client_id
+
+  /** A second website of A's client, with its own key and the same shipping page. */
+  async function siblingOfA(): Promise<{ projectId: string; secret: string }> {
+    const created = await createWebsite(adminCtx(), await clientOf(A), { name: 'Acme help', websiteUrl: 'https://help.acme.example' }, publicResolver)
+    await rawAs({ scope: 'platform' }, `UPDATE rag_crawl_jobs SET state = 'cancelled', dispatch_requested_at = NULL`)
+    await addDoc(created.website.projectId, 'https://help.acme.example/shipping', 'Acme shipping help', '## Shipping\n\nAcme standard shipping takes 3 business days.')
+    await drain(queue, { queue } as never)
+    return { projectId: created.website.projectId, secret: created.credential.token }
+  }
+
+  it('counts searches of all the client’s websites against one monthly quota, alerting once', async () => {
+    await rawAs({ scope: 'platform' }, 'UPDATE rag_clients SET monthly_searches = 2 WHERE client_id = $1', [await clientOf(A)])
+    const sibling = await siblingOfA()
+    expect((await search(aSecret, 'How long does standard shipping take?')).status).toBe(200)
+    expect((await search(sibling.secret, 'How long does standard shipping take?')).status).toBe(200)
+    const third = await search(aSecret, 'How long does standard shipping take?')
+    expect([third.status, third.body.error?.code]).toEqual([429, 'quota_exceeded'])
+    expect((await search(bSecret, 'How long does standard shipping take?')).status).toBe(200) // another client is unaffected
+    const alerts = await rawAs({ scope: 'platform' }, `SELECT 1 FROM rag_audit_logs WHERE action = 'quota.client_soft_limit' AND target_id = $1`, [await clientOf(A)])
+    expect(alerts).toHaveLength(1)
+  })
+
+  it('a throttling plan keeps serving a few searches a minute after the quota', async () => {
+    const plans = await rawAs<{ id: number }>(
+      { scope: 'platform' },
+      `INSERT INTO rag_plans (code, name, monthly_searches, over_quota, throttle_per_minute) VALUES ('soft', 'Soft', 1, 'throttle', 1) RETURNING id`,
+    )
+    await rawAs({ scope: 'platform' }, 'UPDATE rag_clients SET plan_id = $1 WHERE client_id = $2', [plans[0]!.id, await clientOf(A)])
+    expect((await search(aSecret, 'How long does standard shipping take?')).status).toBe(200) // within the quota
+    expect((await search(aSecret, 'How long does standard shipping take?')).status).toBe(200) // over it: throttled, still served
+    const r = await search(aSecret, 'How long does standard shipping take?')
+    expect([r.status, r.body.error?.code]).toEqual([429, 'quota_exceeded'])
+    expect(Number(r.headers.get('retry-after'))).toBeGreaterThan(0)
+  })
+
+  it('an inactive or suspended client gets client_inactive; the playground still works for admins', async () => {
+    await rawAs({ scope: 'platform' }, `UPDATE rag_clients SET status = 'suspended', status_reason = 'test' WHERE client_id = $1`, [await clientOf(A)])
+    const r = await search(aSecret, 'How long does standard shipping take?')
+    expect([r.status, r.body.error?.code]).toEqual([401, 'unauthorized'])
+    const playground = await runSearch(projectCtx(A), 'How long does standard shipping take?', { channel: 'playground', requestId: 'req_pg' })
+    expect(playground.grounded).toBe(true)
   })
 })

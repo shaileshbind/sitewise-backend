@@ -1,4 +1,4 @@
-import { purgeDeletedClients } from '../clients/service'
+import { purgeDeletedWebsites } from '../websites/service'
 import { providerAvailable } from '../ai/registry'
 import { enqueueRunPages } from '../cms/worker'
 import { startCrawl } from '../crawler/service'
@@ -51,7 +51,8 @@ export async function dispatchPending(queue: JobQueue, batch = 20): Promise<numb
       await queue.sendMany('doc.index', docs.map((d) => ({ data: d, opts: { singletonKey: `index:${d.documentId}:${Date.now()}`, groupId: d.projectId } })))
     }
     const { rows: reembeds } = await db.query<{ project_id: string; reembed_target_space: number }>(
-      `SELECT project_id, reembed_target_space FROM rag_clients WHERE reembed_target_space = ANY($1::smallint[]) AND status = 'active'`,
+      `SELECT w.project_id, w.reembed_target_space FROM rag_websites w JOIN rag_clients k ON k.client_id = w.client_id
+       WHERE w.reembed_target_space = ANY($1::smallint[]) AND w.status = 'active' AND k.status IN ('active', 'pending')`,
       [available],
     )
     for (const r of reembeds) {
@@ -65,8 +66,9 @@ export async function dispatchPending(queue: JobQueue, batch = 20): Promise<numb
 export async function scheduleCmsReconciles(minHours = 6): Promise<number> {
   return withPlatformTx(systemAdmin('cms-reconcile'), async (db) => {
     const { rows } = await db.query<{ id: string; project_id: string; config: { collections?: { slug: string }[] } }>(
-      `SELECT s.id::text, s.project_id, s.config FROM rag_content_sources s JOIN rag_clients c ON c.project_id = s.project_id
-       WHERE s.kind = 'payload_remote' AND s.enabled AND s.token_enc IS NOT NULL AND c.status = 'active'
+      `SELECT s.id::text, s.project_id, s.config FROM rag_content_sources s JOIN rag_websites c ON c.project_id = s.project_id
+         JOIN rag_clients k ON k.client_id = c.client_id
+       WHERE s.kind = 'payload_remote' AND s.enabled AND s.token_enc IS NOT NULL AND c.status = 'active' AND k.status IN ('active', 'pending')
          AND NOT EXISTS (SELECT 1 FROM rag_cms_sync_runs r WHERE r.source_id = s.id AND r.state IN ('queued', 'running'))
          AND coalesce((SELECT max(r.created_at) FROM rag_cms_sync_runs r WHERE r.source_id = s.id), '-infinity') < now() - make_interval(hours => $1)
        LIMIT 50`,
@@ -80,17 +82,23 @@ export async function scheduleCmsReconciles(minHours = 6): Promise<number> {
   })
 }
 
-/** Client crawls whose recrawl interval has passed get a scheduled (incremental) crawl. */
+/**
+ * Websites whose recrawl interval has passed get a scheduled (incremental) crawl. The interval is the website's
+ * setting (default weekly, 0 = off), never shorter than its client's plan allows (a plan may have changed since).
+ */
 export async function scheduleRecrawls(): Promise<number> {
   const admin = systemAdmin('schedule-recrawls')
   const due = await withPlatformTx(admin, async (db) => {
     const { rows } = await db.query<{ project_id: string }>(
-      `SELECT c.project_id FROM rag_clients c
-       WHERE c.status = 'active'
-         AND coalesce((c.indexing_config->>'recrawlIntervalHours')::int, 168) > 0
+      `SELECT c.project_id FROM rag_websites c
+         JOIN rag_clients k ON k.client_id = c.client_id
+         JOIN rag_plans p ON p.id = k.plan_id
+         CROSS JOIN LATERAL (SELECT coalesce((c.indexing_config->>'recrawlIntervalHours')::int, 168) AS hours) cfg
+       WHERE c.status = 'active' AND k.status IN ('active', 'pending')
+         AND cfg.hours > 0
          AND NOT EXISTS (SELECT 1 FROM rag_crawl_jobs j WHERE j.project_id = c.project_id AND j.state IN ('queued', 'running', 'paused'))
          AND coalesce((SELECT max(j.finished_at) FROM rag_crawl_jobs j WHERE j.project_id = c.project_id AND j.state = 'completed'), '-infinity')
-             < now() - make_interval(hours => coalesce((c.indexing_config->>'recrawlIntervalHours')::int, 168))
+             < now() - make_interval(hours => greatest(cfg.hours, coalesce(k.min_recrawl_hours, p.min_recrawl_hours)))
        LIMIT 50`,
     )
     return rows.map((r) => r.project_id)
@@ -117,7 +125,7 @@ export async function recoverStuckWork(olderThanSeconds = 600): Promise<number> 
 }
 
 export async function runHardDeletes(): Promise<number> {
-  return (await purgeDeletedClients(systemAdmin('hard-delete'))).length
+  return (await purgeDeletedWebsites(systemAdmin('hard-delete'))).length
 }
 
 /** Daily: search logs older than each client's retention period are deleted (section 11). */

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 
 import { getCoreEnv } from '../config/env'
-import { getOwnClient, type Client } from '../db/repositories/clients'
+import { canIndex, getOwnWebsite, isBeingDeleted, type Website } from '../db/repositories/websites'
 import {
   addToFrontier,
   ensureWebsiteSource,
@@ -38,7 +38,7 @@ import { inHostScope, looksLikeNonHtml, normalizeCrawlUrl, type HostScope } from
  * seeds the frontier; each `crawl.page` fetches and processes one URL. All state lives in rag_crawl_jobs /
  * rag_crawl_urls, so pause, resume, cancel and crashes are safe between tasks.
  *
- * Every task re-loads the client in a project-scoped transaction and stops if the client is no longer active.
+ * Every task re-loads the website in a project-scoped transaction and stops if it (or its client) may no longer be indexed.
  * The fetch is scoped to the client's own host: a project ID in a payload can't point a crawl at another site,
  * because the URL always comes from that project's own rows.
  */
@@ -63,9 +63,9 @@ const MIN_TEXT_CHARS = 50
 const systemContext = (projectId: string, job: string): ProjectContext =>
   createProjectContext({ projectId, actor: { type: 'system', job }, scopes: [], meta: { requestId: `job_${job}`, ip: null } })
 
-const scopeOf = (client: Client): HostScope => ({ host: client.websiteHost, includeSubdomains: client.includeSubdomains })
+const scopeOf = (client: Website): HostScope => ({ host: client.websiteHost, includeSubdomains: client.includeSubdomains })
 
-function fetcherFor(client: Client, deps: CrawlerDeps): SafeFetcher {
+function fetcherFor(client: Website, deps: CrawlerDeps): SafeFetcher {
   const scope = scopeOf(client)
   return createSafeFetcher({
     userAgent: getCoreEnv().CRAWLER_USER_AGENT,
@@ -102,13 +102,13 @@ function robotsFor(job: CrawlJob & { robotsTxt: string | null }, userAgent: stri
   return rules
 }
 
-/** Client gone inactive mid-crawl: its job pauses (data kept); a deleted client's job is cancelled. */
-async function stopForClient(db: ProjectDb, job: CrawlJob, client: Client | null): Promise<void> {
-  if (!client || client.status === 'pending_deletion') {
-    await transitionJob(db, job.projectId, job.id, ['queued', 'running', 'paused'], 'cancelled', { finished: true, error: 'Client deleted' })
-    await skipOpenUrls(db, job.projectId, job.id, 'client deleted')
+/** Website or client gone inactive mid-crawl: its job pauses (data kept); if either is being deleted, it is cancelled. */
+async function stopForWebsite(db: ProjectDb, job: CrawlJob, website: Website | null): Promise<void> {
+  if (!website || isBeingDeleted(website)) {
+    await transitionJob(db, job.projectId, job.id, ['queued', 'running', 'paused'], 'cancelled', { finished: true, error: 'Website deleted' })
+    await skipOpenUrls(db, job.projectId, job.id, 'website deleted')
   } else {
-    await transitionJob(db, job.projectId, job.id, ['queued', 'running'], 'paused', { error: 'Client inactive' })
+    await transitionJob(db, job.projectId, job.id, ['queued', 'running'], 'paused', { error: 'Website or client inactive' })
   }
 }
 
@@ -117,11 +117,11 @@ async function stopForClient(db: ProjectDb, job: CrawlJob, client: Client | null
 export async function handleCrawlPlan(data: JobPayloads['crawl.plan'], deps: CrawlerDeps): Promise<void> {
   const ctx = systemContext(data.projectId, 'crawl.plan')
   const start = await withProjectTx(ctx, async (db) => {
-    const client = await getOwnClient(db)
+    const client = await getOwnWebsite(db)
     const job = await getCrawlJob(db, data.crawlJobId, { forUpdate: true })
     if (!job || job.state !== 'queued') return null
-    if (!client || client.status !== 'active') {
-      await stopForClient(db, job, client)
+    if (!client || !canIndex(client)) {
+      await stopForWebsite(db, job, client)
       return null
     }
     const running = await transitionJob(db, job.projectId, job.id, ['queued'], 'running', { started: true })
@@ -219,11 +219,11 @@ export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: Cra
 
   // 1. Re-check client and job, claim the URL.
   const claim = await withProjectTx(ctx, async (db) => {
-    const client = await getOwnClient(db)
+    const client = await getOwnWebsite(db)
     const job = await getCrawlJob(db, data.crawlJobId, { forUpdate: true })
     if (!job) return null
-    if (!client || client.status !== 'active') {
-      await stopForClient(db, job, client)
+    if (!client || !canIndex(client)) {
+      await stopForWebsite(db, job, client)
       return null
     }
     if (job.state !== 'running') return null // paused: URL stays pending; cancelled: already skipped

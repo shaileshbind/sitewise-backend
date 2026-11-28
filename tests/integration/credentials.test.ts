@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 
-import { changeClientStatus, restoreDeletedClient, setAllowedOrigins, softDeleteClient } from '@/rag/clients/service'
+import { changeWebsiteStatus, restoreDeletedWebsite, setAllowedOrigins, softDeleteWebsite } from '@/rag/websites/service'
 import { issueCredential, revoke, rotateCredential } from '@/rag/credentials/service'
 import { getPool } from '@/rag/db/pool'
 import { listCredentials } from '@/rag/db/repositories/credentials'
@@ -8,9 +8,9 @@ import { withPlatformTx } from '@/rag/db/tx'
 import { consumeRateLimit, peekRateLimit } from '@/rag/http/rateLimit'
 import { resolveCredential, type AuthRequest } from '@/rag/tenancy/resolveCredential'
 
-import { adminCtx, meta, rawAs, resetSchema, seedClient, type SeededClient } from './helpers'
+import { adminCtx, meta, rawAs, resetSchema, seedWebsite, type SeededWebsite } from './helpers'
 
-let a: SeededClient
+let a: SeededWebsite
 
 const auth = (token: string, extra: Partial<AuthRequest> = {}) =>
   resolveCredential({ authorization: `Bearer ${token}`, origin: null, requiredScope: 'search:read', meta, ...extra })
@@ -26,7 +26,7 @@ const failedAudits = async (projectId: string) =>
 
 beforeEach(async () => {
   await resetSchema()
-  a = await seedClient('Acme', 'https://acme.example')
+  a = await seedWebsite('Acme', 'https://acme.example')
 })
 
 describe('secret shown once, stored only as a hash', () => {
@@ -36,7 +36,7 @@ describe('secret shown once, stored only as a hash', () => {
       `SELECT row_to_json(t)::text AS row FROM (
          SELECT * FROM rag_credentials) t
        UNION ALL SELECT row_to_json(t)::text FROM (SELECT * FROM rag_audit_logs) t
-       UNION ALL SELECT row_to_json(t)::text FROM (SELECT * FROM rag_clients) t`,
+       UNION ALL SELECT row_to_json(t)::text FROM (SELECT * FROM rag_websites) t`,
     )
     const secretPart = a.secret.split('_').slice(3).join('_')
     for (const { row } of dump) {
@@ -97,16 +97,16 @@ describe('authentication', () => {
   })
 
   it('stops working when the client is deactivated, and works again when reactivated', async () => {
-    await changeClientStatus(adminCtx(), a.projectId, 'inactive')
+    await changeWebsiteStatus(adminCtx(), a.projectId, 'inactive')
     expect(await auth(a.secret)).toEqual({ ok: false, reason: 'client_inactive' })
-    await changeClientStatus(adminCtx(), a.projectId, 'active')
+    await changeWebsiteStatus(adminCtx(), a.projectId, 'active')
     expect((await auth(a.secret)).ok).toBe(true)
   })
 
   it('stops working when the client is soft-deleted, and works again after restore', async () => {
-    await softDeleteClient(adminCtx(), a.projectId, { confirmName: 'Acme', graceDays: 7 })
+    await softDeleteWebsite(adminCtx(), a.projectId, { confirmName: 'Acme', graceDays: 7 })
     expect(await auth(a.secret)).toEqual({ ok: false, reason: 'client_inactive' })
-    await restoreDeletedClient(adminCtx(), a.projectId)
+    await restoreDeletedWebsite(adminCtx(), a.projectId)
     expect((await auth(a.secret)).ok).toBe(true)
   })
 })
@@ -173,7 +173,7 @@ describe('rotation and revocation', () => {
       [a.projectId],
     )
     // The refused use of the revoked key is on record too.
-    expect(actions.map((x) => x.action)).toEqual(['client.create', 'credential.create', 'crawl.start', 'credential.revoke', 'credential.auth_failed'])
+    expect(actions.map((x) => x.action)).toEqual(['website.create', 'credential.create', 'crawl.start', 'credential.revoke', 'credential.auth_failed'])
   })
 })
 

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { createFakeEmbedder } from '@/rag/ai/fake'
 import { clearEmbeddingProviders, registerEmbeddingProvider } from '@/rag/ai/registry'
-import { purgeDeletedClients, softDeleteClient } from '@/rag/clients/service'
+import { purgeDeletedWebsites, softDeleteWebsite } from '@/rag/websites/service'
 import { ensureWebsiteSource } from '@/rag/db/repositories/crawl'
 import { upsertWebsiteDocument } from '@/rag/db/repositories/documents'
 import { spaceTableSql } from '@/rag/db/schema/indexSchema'
@@ -218,8 +218,8 @@ describe('isolation', () => {
     await addDoc(A, '/widgets', 'Widgets', bodyOf('Widgets', 5))
     await addDoc(B, '/beta', 'Beta', bodyOf('Beta', 5))
     await run()
-    await softDeleteClient(adminCtx(), A, { confirmName: 'Acme', graceDays: 0 })
-    await purgeDeletedClients(systemCtx())
+    await softDeleteWebsite(adminCtx(), A, { confirmName: 'Acme', graceDays: 0 })
+    await purgeDeletedWebsites(systemCtx())
     for (const t of ['rag_chunk_vectors_s1', 'rag_document_chunks', 'rag_usage_events', 'rag_documents']) {
       expect({ t, n: await count(`SELECT count(*)::int AS n FROM ${t} WHERE project_id = $1`, [A]) }).toEqual({ t, n: 0 })
     }
@@ -246,7 +246,7 @@ describe('model change', () => {
 
     const client = await rawAs<{ active_embedding_space: number; reembed_target_space: number | null }>(
       { scope: 'platform' },
-      'SELECT active_embedding_space, reembed_target_space FROM rag_clients WHERE project_id = $1',
+      'SELECT active_embedding_space, reembed_target_space FROM rag_websites WHERE project_id = $1',
       [A],
     )
     expect(client[0]).toEqual({ active_embedding_space: 2, reembed_target_space: null })
@@ -255,7 +255,7 @@ describe('model change', () => {
     expect(await count('SELECT count(*)::int AS n FROM rag_chunk_vectors_s1 WHERE project_id = $1', [A])).toBe(chunks)
     // The other client is untouched.
     expect(await count('SELECT count(*)::int AS n FROM rag_chunk_vectors_s2 WHERE project_id = $1', [B])).toBe(0)
-    expect((await rawAs<{ s: number }>({ scope: 'platform' }, 'SELECT active_embedding_space AS s FROM rag_clients WHERE project_id = $1', [B]))[0]!.s).toBe(1)
+    expect((await rawAs<{ s: number }>({ scope: 'platform' }, 'SELECT active_embedding_space AS s FROM rag_websites WHERE project_id = $1', [B]))[0]!.s).toBe(1)
     await expect(startReembed(adminCtx(), A, 2)).rejects.toMatchObject({ code: 'conflict' })
   })
 })

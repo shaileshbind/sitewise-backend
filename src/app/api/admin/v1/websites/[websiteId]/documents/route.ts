@@ -1,11 +1,11 @@
 import { z } from 'zod'
 
-import { getClient } from '@/rag/db/repositories/clients'
+import { getWebsite } from '@/rag/db/repositories/websites'
 import { listDocuments } from '@/rag/db/repositories/documents'
 import { withPlatformTx } from '@/rag/db/tx'
 import { adminRoute } from '@/rag/http/adminRoute'
 import { ApiError } from '@/rag/http/errors'
-import { parseParams, projectIdParam } from '@/rag/http/params'
+import { parseParams, websiteIdParam } from '@/rag/http/params'
 import { parseOr400, searchParamsObject } from '@/rag/http/route'
 
 const query = z
@@ -17,11 +17,11 @@ const query = z
   })
   .strict()
 
-export const GET = adminRoute<{ projectId: string }>('documents.list', async ({ req, params, admin }) => {
-  const { projectId } = parseParams(projectIdParam, params)
+export const GET = adminRoute<{ websiteId: string }>('documents.list', async ({ req, params, admin }) => {
+  const { projectId } = parseParams(websiteIdParam, params)
   const q = parseOr400(query, searchParamsObject(req))
   return withPlatformTx(admin, async (db) => {
-    if (!(await getClient(db, projectId))) throw new ApiError('not_found', 'Client not found')
+    if (!(await getWebsite(db, projectId))) throw new ApiError('not_found', 'Website not found')
     const { items, total } = await listDocuments(db, projectId, { status: q.status, q: q.q || undefined, limit: q.pageSize, offset: (q.page - 1) * q.pageSize })
     return { items, total, page: q.page, pageSize: q.pageSize }
   })

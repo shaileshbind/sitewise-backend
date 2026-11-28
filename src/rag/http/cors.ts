@@ -18,10 +18,14 @@ export function corsHeaders(origin: string): Record<string, string> {
   }
 }
 
-/** Preflight requests carry no credential, so they are answered for origins that any active client allows. */
+/** Preflight requests carry no credential, so they are answered for origins that any servable website allows. */
 export async function originAllowedByAnyClient(origin: string): Promise<boolean> {
   const { rows } = await withAuthTx((db) =>
-    db.query(`SELECT 1 FROM rag_clients WHERE status = 'active' AND $1 = ANY(allowed_origins) LIMIT 1`, [origin]),
+    db.query(
+      `SELECT 1 FROM rag_websites w JOIN rag_clients c ON c.client_id = w.client_id
+       WHERE w.status = 'active' AND c.status = 'active' AND $1 = ANY(w.allowed_origins) LIMIT 1`,
+      [origin],
+    ),
   )
   return rows.length > 0
 }

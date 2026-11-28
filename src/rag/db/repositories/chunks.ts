@@ -42,7 +42,7 @@ export const embedTextOf = (c: { heading_context: string | null; content: string
 // --- indexing ledger -----------------------------------------------------------------------------------------------
 
 /**
- * Claims pending documents of active clients whose active embedding space can run now. A claim older than
+ * Claims pending documents of indexable websites (active website, active or pending client) whose active embedding space can run now. A claim older than
  * `staleSeconds` (a crashed or throttled task) can be claimed again.
  */
 export async function claimPendingDocuments(db: PlatformDb, limit: number, availableSpaces: number[], staleSeconds = 120): Promise<{ projectId: string; documentId: string }[]> {
@@ -50,8 +50,8 @@ export async function claimPendingDocuments(db: PlatformDb, limit: number, avail
   const { rows } = await db.query<{ project_id: string; id: string }>(
     `UPDATE rag_documents SET index_claimed_at = now()
      WHERE id IN (
-       SELECT d.id FROM rag_documents d JOIN rag_clients c ON c.project_id = d.project_id
-       WHERE d.status = 'pending' AND c.status = 'active' AND c.active_embedding_space = ANY($2::smallint[])
+       SELECT d.id FROM rag_documents d JOIN rag_websites c ON c.project_id = d.project_id JOIN rag_clients k ON k.client_id = c.client_id
+       WHERE d.status = 'pending' AND c.status = 'active' AND k.status IN ('active', 'pending') AND c.active_embedding_space = ANY($2::smallint[])
          AND (d.index_claimed_at IS NULL OR d.index_claimed_at < now() - make_interval(secs => $3))
        ORDER BY d.index_claimed_at NULLS FIRST, d.id
        LIMIT $1 FOR UPDATE OF d SKIP LOCKED)
@@ -246,7 +246,7 @@ export async function completeReembedIfReady(db: ProjectDb, target: SpaceInfo): 
   const { chunks, vectors } = rows[0]!
   if (vectors < chunks) return false
   const r = await db.query(
-    `UPDATE rag_clients SET active_embedding_space = $2, reembed_target_space = NULL, updated_at = now()
+    `UPDATE rag_websites SET active_embedding_space = $2, reembed_target_space = NULL, updated_at = now()
      WHERE project_id = $1 AND reembed_target_space = $2`,
     [db.ctx.projectId, target.id],
   )
@@ -280,7 +280,7 @@ export async function indexStatus(db: PlatformDb, projectId: string) {
   const docs = await db.query<{ status: string; n: number }>(`SELECT status, count(*)::int AS n FROM rag_documents WHERE project_id = $1 GROUP BY status`, [projectId])
   const chunks = await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM rag_document_chunks WHERE project_id = $1`, [projectId])
   const client = await db.query<{ active_embedding_space: number; reembed_target_space: number | null }>(
-    `SELECT active_embedding_space, reembed_target_space FROM rag_clients WHERE project_id = $1`,
+    `SELECT active_embedding_space, reembed_target_space FROM rag_websites WHERE project_id = $1`,
     [projectId],
   )
   const vectors: Record<string, number> = {}

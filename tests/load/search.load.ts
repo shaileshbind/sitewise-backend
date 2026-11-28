@@ -7,14 +7,14 @@ import { POST } from '@/app/api/v1/search/route'
 import { clearChatProviders, registerChatProvider, type ChatProvider } from '@/rag/ai/chat'
 import { createFakeEmbedder } from '@/rag/ai/fake'
 import { clearEmbeddingProviders, registerEmbeddingProvider } from '@/rag/ai/registry'
-import { createClient } from '@/rag/clients/service'
+import { createWebsite } from '@/rag/websites/service'
 import { issueCredential } from '@/rag/credentials/service'
 import { ensureWebsiteSource } from '@/rag/db/repositories/crawl'
 import { upsertWebsiteDocument } from '@/rag/db/repositories/documents'
 import { withPlatformTx, withProjectTx } from '@/rag/db/tx'
 
 import { drain, MemoryQueue } from '../integration/crawlHarness'
-import { adminCtx, projectCtx, publicResolver, rawAs, resetSchema } from '../integration/helpers'
+import { adminCtx, projectCtx, publicResolver, rawAs, resetSchema, seedClient } from '../integration/helpers'
 
 /**
  * Load test of the search path that this platform owns: key lookup, rate limits, quota, query embedding call,
@@ -141,10 +141,10 @@ beforeAll(async () => {
   for (let c = 0; c < CLIENTS; c++) {
     const slug = `store${c}`
     const site = `https://${slug}.example/`
-    const created = await createClient(adminCtx(), { name: `Load ${slug}`, websiteUrl: site }, publicResolver)
+    const created = await createWebsite(adminCtx(), await seedClient(), { name: `Load ${slug}`, websiteUrl: site }, publicResolver)
     const keys = [created.credential.token]
-    for (let k = 1; k < KEYS_PER_CLIENT; k++) keys.push((await withPlatformTx(adminCtx(), (db) => issueCredential(db, { projectId: created.client.projectId, kind: 'secret' }))).token)
-    clients.push({ projectId: created.client.projectId, site, slug, keys })
+    for (let k = 1; k < KEYS_PER_CLIENT; k++) keys.push((await withPlatformTx(adminCtx(), (db) => issueCredential(db, { projectId: created.website.projectId, kind: 'secret' }))).token)
+    clients.push({ projectId: created.website.projectId, site, slug, keys })
   }
   // A key used only by the burst test, so the latency runs haven't spent any of its allowance.
   burstKey = (await withPlatformTx(adminCtx(), (db) => issueCredential(db, { projectId: clients[0]!.projectId, kind: 'secret' }))).token

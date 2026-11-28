@@ -1,32 +1,32 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 
-import { purgeDeletedClients, softDeleteClient } from '@/rag/clients/service'
+import { purgeDeletedWebsites, softDeleteWebsite } from '@/rag/websites/service'
 import { getPool } from '@/rag/db/pool'
-import { getOwnClient, PROJECT_TABLES_DELETE_ORDER, vectorTables } from '@/rag/db/repositories/clients'
+import { getOwnWebsite, PROJECT_TABLES_DELETE_ORDER, vectorTables } from '@/rag/db/repositories/websites'
 import { listOwnCredentials, touchLastUsed } from '@/rag/db/repositories/credentials'
 import { withPlatformTx, withProjectTx } from '@/rag/db/tx'
 import { resolveCredential } from '@/rag/tenancy/resolveCredential'
 
-import { adminCtx, meta, projectCtx, rawAs, resetSchema, seedClient, systemCtx, type SeededClient } from './helpers'
+import { adminCtx, meta, projectCtx, rawAs, resetSchema, seedWebsite, systemCtx, type SeededWebsite } from './helpers'
 
 /**
  * Two clients with deliberately overlapping data (same site path, same labels). Every repository function, raw SQL
  * under each scope, and deletion must stay inside the authenticated project.
  */
 
-let a: SeededClient
-let b: SeededClient
+let a: SeededWebsite
+let b: SeededWebsite
 
 beforeEach(async () => {
   await resetSchema()
-  a = await seedClient('Acme', 'https://acme.example/en/')
-  b = await seedClient('Beta', 'https://beta.example/en/')
+  a = await seedWebsite('Acme', 'https://acme.example/en/')
+  b = await seedWebsite('Beta', 'https://beta.example/en/')
 })
 
 describe('repository functions', () => {
-  it('getOwnClient returns only the context project', async () => {
-    expect((await withProjectTx(projectCtx(a.projectId), getOwnClient))?.projectId).toBe(a.projectId)
-    expect((await withProjectTx(projectCtx(b.projectId), getOwnClient))?.projectId).toBe(b.projectId)
+  it('getOwnWebsite returns only the context project', async () => {
+    expect((await withProjectTx(projectCtx(a.projectId), getOwnWebsite))?.projectId).toBe(a.projectId)
+    expect((await withProjectTx(projectCtx(b.projectId), getOwnWebsite))?.projectId).toBe(b.projectId)
   })
 
   it('listOwnCredentials returns only the context project', async () => {
@@ -44,20 +44,20 @@ describe('repository functions', () => {
 
 describe('database layer (RLS) under a project scope', () => {
   it("cannot read another project's rows even when the SQL forgets the project filter", async () => {
-    const clients = await rawAs<{ project_id: string }>({ scope: 'project', projectId: a.projectId }, 'SELECT project_id FROM rag_clients')
+    const clients = await rawAs<{ project_id: string }>({ scope: 'project', projectId: a.projectId }, 'SELECT project_id FROM rag_websites')
     expect(clients.map((c) => c.project_id)).toEqual([a.projectId])
     const creds = await rawAs<{ project_id: string }>({ scope: 'project', projectId: a.projectId }, 'SELECT project_id FROM rag_credentials')
     expect(new Set(creds.map((c) => c.project_id))).toEqual(new Set([a.projectId]))
   })
 
   it("cannot update or delete another project's rows", async () => {
-    const updated = await rawAs({ scope: 'project', projectId: a.projectId }, `UPDATE rag_clients SET name = 'pwned' WHERE project_id = $1 RETURNING 1`, [b.projectId])
+    const updated = await rawAs({ scope: 'project', projectId: a.projectId }, `UPDATE rag_websites SET name = 'pwned' WHERE project_id = $1 RETURNING 1`, [b.projectId])
     expect(updated).toEqual([])
     const deleted = await rawAs({ scope: 'project', projectId: a.projectId }, 'DELETE FROM rag_credentials WHERE project_id = $1 RETURNING 1', [b.projectId])
     expect(deleted).toEqual([])
     const { rows } = await getPool().query('SELECT 1') // pool still healthy
     expect(rows).toHaveLength(1)
-    const bRow = await rawAs<{ name: string }>({ scope: 'platform' }, 'SELECT name FROM rag_clients WHERE project_id = $1', [b.projectId])
+    const bRow = await rawAs<{ name: string }>({ scope: 'platform' }, 'SELECT name FROM rag_websites WHERE project_id = $1', [b.projectId])
     expect(bRow[0]?.name).toBe('Beta')
   })
 
@@ -98,8 +98,8 @@ describe('authentication resolves only the credential’s own project', () => {
 describe('deletion', () => {
   it('hard delete removes every row for the project and leaves the other client untouched', async () => {
     const before = await rawAs<{ n: number }>({ scope: 'platform' }, 'SELECT count(*)::int AS n FROM rag_credentials WHERE project_id = $1', [b.projectId])
-    await softDeleteClient(adminCtx(), a.projectId, { confirmName: 'Acme', graceDays: 0 })
-    const purged = await purgeDeletedClients(systemCtx())
+    await softDeleteWebsite(adminCtx(), a.projectId, { confirmName: 'Acme', graceDays: 0 })
+    const purged = await purgeDeletedWebsites(systemCtx())
     expect(purged.map((p) => p.projectId)).toEqual([a.projectId])
 
     for (const table of PROJECT_TABLES_DELETE_ORDER) {
@@ -111,7 +111,7 @@ describe('deletion', () => {
     expect((await resolveCredential({ authorization: `Bearer ${b.secret}`, origin: null, requiredScope: 'search:read', meta })).ok).toBe(true)
 
     // The deletion itself stays on record.
-    const auditRows = await rawAs<{ action: string }>({ scope: 'platform' }, `SELECT action FROM rag_audit_logs WHERE project_id = $1 AND action = 'client.hard_delete'`, [a.projectId])
+    const auditRows = await rawAs<{ action: string }>({ scope: 'platform' }, `SELECT action FROM rag_audit_logs WHERE project_id = $1 AND action = 'website.hard_delete'`, [a.projectId])
     expect(auditRows).toHaveLength(1)
   })
 
