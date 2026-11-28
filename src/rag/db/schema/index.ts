@@ -4,6 +4,7 @@ import { CRAWL_DOWN, CRAWL_UP } from './crawlSchema'
 import { INDEX_DOWN, INDEX_UP } from './indexSchema'
 import { SEARCH_DOWN, SEARCH_UP } from './searchSchema'
 import { V2_CLIENTS_DOWN, V2_CLIENTS_UP } from './v2ClientsSchema'
+import { V2_MARKDOWN_DOWN, V2_MARKDOWN_UP } from './v2MarkdownSchema'
 
 /** rag_* schema steps in migration order (the Payload migrations apply the same SQL). Used by tests to build a fresh schema. */
 export const RAG_SCHEMA_STEPS: { name: string; up: string; down: string }[] = [
@@ -13,4 +14,5 @@ export const RAG_SCHEMA_STEPS: { name: string; up: string; down: string }[] = [
   { name: 'index', up: INDEX_UP, down: INDEX_DOWN },
   { name: 'search', up: SEARCH_UP, down: SEARCH_DOWN },
   { name: 'v2-clients', up: V2_CLIENTS_UP, down: V2_CLIENTS_DOWN },
+  { name: 'v2-markdown', up: V2_MARKDOWN_UP, down: V2_MARKDOWN_DOWN },
 ]

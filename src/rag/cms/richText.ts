@@ -1,8 +1,8 @@
 import { cleanText, htmlToText } from '../crawler/extract'
+import { escapeInline, escapeLineStart, renderBlock } from '../markdown/render'
 
 /**
- * CMS field values → structured text in the same format as crawled pages (headings as `#`, list items as `-`/`1.`,
- * tables as `a | b` rows). Independent of the client's Payload version: understands Lexical (Payload 3), Slate
+ * CMS field values → Markdown in the same format as crawled pages (`rag-md/1`, markdown/render.ts). Independent of the client's Payload version: understands Lexical (Payload 3), Slate
  * (Payload 2), HTML strings, plain text, and blocks/arrays of those.
  *
  * Uploads, relationships and other non-text nodes are skipped. In blocks, only text-bearing values are kept: keys
@@ -21,6 +21,13 @@ const SKIP_KEYS = new Set([
 const MAX_DEPTH = 30
 
 const inline = (s: string) => cleanText(s).replace(/\s+/g, ' ').trim()
+/** Escaped running text, line by line (paragraphs keep their line breaks). */
+const para = (s: string) =>
+  escapeInline(s)
+    .split('\n')
+    .map((l) => escapeLineStart(l.trim()))
+    .filter(Boolean)
+    .join('\n')
 
 // --- Lexical ------------------------------------------------------------------------------------------------------
 
@@ -44,7 +51,7 @@ function lexicalBlocks(nodes: unknown, out: string[], depth = 0): void {
       case 'heading': {
         const level = Math.min(6, Math.max(1, Number(String(node.tag ?? 'h2').replace('h', '')) || 2))
         const t = inline(lexicalInline(node))
-        if (t) out.push(`${'#'.repeat(level)} ${t}`)
+        if (t) out.push(`${'#'.repeat(level)} ${escapeInline(t)}`)
         break
       }
       case 'list': {
@@ -55,7 +62,7 @@ function lexicalBlocks(nodes: unknown, out: string[], depth = 0): void {
           // Nested lists inside an item are flattened after it.
           const nested = ((item.children as Node[] | undefined) ?? []).filter((c) => isObj(c) && c.type === 'list')
           const t = inline(lexicalInline({ ...item, children: ((item.children as Node[] | undefined) ?? []).filter((c) => !(isObj(c) && c.type === 'list')) }))
-          if (t) out.push(`${ordered ? `${++n}.` : '-'} ${t}`)
+          if (t) out.push(`${ordered ? `${++n}.` : '-'} ${escapeInline(t)}`)
           lexicalBlocks(nested, out, depth + 1)
         }
         break
@@ -63,20 +70,28 @@ function lexicalBlocks(nodes: unknown, out: string[], depth = 0): void {
       case 'quote':
       case 'paragraph': {
         const t = cleanText(lexicalInline(node)).replace(/[ \t]+/g, ' ').replace(/ *\n */g, '\n').trim()
-        if (t) out.push(node.type === 'quote' ? `> ${t}` : t)
+        if (t)
+          out.push(
+            node.type === 'quote'
+              ? para(t)
+                  .split('\n')
+                  .map((l) => `> ${l}`)
+                  .join('\n')
+              : para(t),
+          )
         break
       }
       case 'table': {
         const rows = ((node.children as Node[] | undefined) ?? [])
           .filter(isObj)
-          .map((row) => ((row.children as Node[] | undefined) ?? []).filter(isObj).map((cell) => inline(lexicalInline(cell))).join(' | '))
-          .filter((r) => r.replace(/[|\s]/g, ''))
-        if (rows.length) out.push(rows.join('\n'))
+          .map((row) => ((row.children as Node[] | undefined) ?? []).filter(isObj).map((cell) => inline(lexicalInline(cell))))
+          .filter((r) => r.some(Boolean))
+        if (rows.length) out.push(renderBlock({ kind: 'table', rows }))
         break
       }
       case 'code': {
-        const t = cleanText(lexicalInline(node)).trim()
-        if (t) out.push(t)
+        const t = lexicalInline(node).replace(/^\n+|\s+$/g, '')
+        if (t.trim()) out.push(renderBlock({ kind: 'code', text: t }))
         break
       }
       case 'block':
@@ -111,18 +126,18 @@ function slateBlocks(nodes: Node[], out: string[], depth = 0): void {
     const type = String(node.type ?? 'p')
     if (/^h[1-6]$/.test(type)) {
       const t = inline(slateInline(node))
-      if (t) out.push(`${'#'.repeat(Number(type[1]))} ${t}`)
+      if (t) out.push(`${'#'.repeat(Number(type[1]))} ${escapeInline(t)}`)
     } else if (type === 'ul' || type === 'ol') {
       let n = 0
       for (const li of (node.children as Node[]) ?? []) {
         const t = inline(slateInline(li))
-        if (t) out.push(`${type === 'ol' ? `${++n}.` : '-'} ${t}`)
+        if (t) out.push(`${type === 'ol' ? `${++n}.` : '-'} ${escapeInline(t)}`)
       }
     } else if (type === 'upload' || type === 'relationship') {
       continue
     } else {
       const t = inline(slateInline(node))
-      if (t) out.push(type === 'blockquote' ? `> ${t}` : t)
+      if (t) out.push(type === 'blockquote' ? `> ${para(t)}` : para(t))
     }
   }
 }
@@ -142,7 +157,7 @@ function valueBlocks(value: unknown, out: string[], depth = 0): void {
       const t = htmlToText(s)
       if (t) out.push(t)
     } else {
-      const t = cleanText(s).trim()
+      const t = para(cleanText(s).trim())
       if (t) out.push(t)
     }
     return
@@ -161,7 +176,7 @@ function valueBlocks(value: unknown, out: string[], depth = 0): void {
   }
 }
 
-/** Flattens the configured body fields of one record into structured text. */
+/** Flattens the configured body fields of one record into Markdown. */
 export function flattenFields(values: unknown[]): string {
   const out: string[] = []
   for (const v of values) valueBlocks(v, out)

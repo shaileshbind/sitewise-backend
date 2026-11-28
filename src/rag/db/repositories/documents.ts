@@ -167,7 +167,11 @@ export type DocumentSummary = {
   status: DocumentStatus
   language: string | null
   bodyChars: number
+  /** Chunks of the live generation (what search reads). */
   chunkCount: number
+  currentVersion: number
+  /** The version search answers from; null until the page is first indexed. */
+  liveVersion: number | null
   missCount: number
   lastFetchedAt: string | null
   lastIndexedAt: string | null
@@ -200,13 +204,15 @@ export async function listDocuments(
     language: string | null
     body_chars: number
     chunk_count: number
+    current_version: number
+    live_version: number | null
     miss_count: number
     last_fetched_at: Date | null
     last_indexed_at: Date | null
     updated_at: Date
   }>(
-    `SELECT id::text, source_type, source_url, title, status, language, length(body) AS body_chars,
-            (SELECT count(*)::int FROM rag_document_chunks c WHERE c.project_id = rag_documents.project_id AND c.document_id = rag_documents.id) AS chunk_count,
+    `SELECT id::text, source_type, source_url, title, status, language, length(body) AS body_chars, current_version, live_version,
+            (SELECT count(*)::int FROM rag_document_chunks c WHERE c.project_id = rag_documents.project_id AND c.document_id = rag_documents.id AND c.generation = rag_documents.live_generation) AS chunk_count,
             miss_count, last_fetched_at,
             last_indexed_at, updated_at
      FROM rag_documents WHERE ${where.join(' AND ')} ORDER BY updated_at DESC, id DESC LIMIT $${values.length - 1} OFFSET $${values.length}`,
@@ -223,6 +229,8 @@ export async function listDocuments(
       language: r.language,
       bodyChars: r.body_chars,
       chunkCount: r.chunk_count,
+      currentVersion: r.current_version,
+      liveVersion: r.live_version,
       missCount: r.miss_count,
       lastFetchedAt: r.last_fetched_at?.toISOString() ?? null,
       lastIndexedAt: r.last_indexed_at?.toISOString() ?? null,
@@ -243,13 +251,15 @@ export async function getDocument(db: PlatformDb, documentId: string): Promise<(
     body: string
     metadata: Record<string, unknown>
     chunk_count: number
+    current_version: number
+    live_version: number | null
     miss_count: number
     last_fetched_at: Date | null
     last_indexed_at: Date | null
     updated_at: Date
   }>(
-    `SELECT id::text, project_id, source_type, source_url, title, status, language, body, metadata,
-            (SELECT count(*)::int FROM rag_document_chunks c WHERE c.project_id = rag_documents.project_id AND c.document_id = rag_documents.id) AS chunk_count,
+    `SELECT id::text, project_id, source_type, source_url, title, status, language, body, metadata, current_version, live_version,
+            (SELECT count(*)::int FROM rag_document_chunks c WHERE c.project_id = rag_documents.project_id AND c.document_id = rag_documents.id AND c.generation = rag_documents.live_generation) AS chunk_count,
             miss_count, last_fetched_at,
             last_indexed_at, updated_at
      FROM rag_documents WHERE id = $1`,
@@ -268,10 +278,142 @@ export async function getDocument(db: PlatformDb, documentId: string): Promise<(
     body: r.body,
     bodyChars: r.body.length,
     chunkCount: r.chunk_count,
+    currentVersion: r.current_version,
+    liveVersion: r.live_version,
     metadata: r.metadata,
     missCount: r.miss_count,
     lastFetchedAt: r.last_fetched_at?.toISOString() ?? null,
     lastIndexedAt: r.last_indexed_at?.toISOString() ?? null,
     updatedAt: r.updated_at.toISOString(),
   }
+}
+
+// --- Markdown versions and export (PLAN_V2 §7) ---------------------------------------------------------------------------
+
+export type VersionSummary = { version: number; format: string; title: string | null; contentHash: string; chars: number; sourceUrl: string; fetchedAt: string | null; createdAt: string }
+
+export async function listVersions(db: PlatformDb, documentId: string): Promise<VersionSummary[]> {
+  const { rows } = await db.query<{ version: number; format: string; title: string | null; h: string; chars: number; source_url: string; fetched_at: Date | null; created_at: Date }>(
+    `SELECT version, format, title, encode(content_hash, 'hex') AS h, length(markdown) AS chars, source_url, fetched_at, created_at
+     FROM rag_document_versions WHERE document_id = $1 ORDER BY version DESC`,
+    [documentId],
+  )
+  return rows.map((r) => ({
+    version: r.version,
+    format: r.format,
+    title: r.title,
+    contentHash: r.h,
+    chars: r.chars,
+    sourceUrl: r.source_url,
+    fetchedAt: r.fetched_at?.toISOString() ?? null,
+    createdAt: r.created_at.toISOString(),
+  }))
+}
+
+export type ExportPage = {
+  pageId: string
+  projectId: string
+  clientId: string
+  url: string
+  title: string | null
+  language: string | null
+  version: number
+  format: string
+  markdown: string
+  contentHash: Buffer
+  fetchedAt: string | null
+  sourceType: string
+}
+
+type ExportRow = {
+  id: string
+  project_id: string
+  client_id: string
+  source_url: string
+  title: string | null
+  language: string | null
+  version: number
+  format: string
+  markdown: string
+  content_hash: Buffer
+  fetched_at: Date | null
+  source_type: string
+}
+
+const EXPORT_SELECT = `SELECT d.id::text, d.project_id, w.client_id, v.source_url, v.title, d.language, v.version, v.format, v.markdown, v.content_hash,
+    v.fetched_at, d.source_type
+  FROM rag_documents d
+  JOIN rag_websites w ON w.project_id = d.project_id
+  JOIN rag_document_versions v ON v.project_id = d.project_id AND v.document_id = d.id`
+
+const toExport = (r: ExportRow): ExportPage => ({
+  pageId: r.id,
+  projectId: r.project_id,
+  clientId: r.client_id,
+  url: r.source_url,
+  title: r.title,
+  language: r.language,
+  version: r.version,
+  format: r.format,
+  markdown: r.markdown,
+  contentHash: r.content_hash,
+  fetchedAt: r.fetched_at?.toISOString() ?? null,
+  sourceType: r.source_type,
+})
+
+/** One version of a page (the current one when `version` is null), with what its front matter needs. */
+export async function getPageVersion(db: PlatformDb, documentId: string, version: number | null): Promise<ExportPage | null> {
+  const { rows } = await db.query<ExportRow>(`${EXPORT_SELECT} WHERE d.id = $1 AND v.version = coalesce($2::int, d.current_version)`, [documentId, version])
+  return rows[0] ? toExport(rows[0]) : null
+}
+
+/** Pages a website export includes: every page with content, except removed (tombstoned) and superseded copies. */
+export async function exportablePageUrls(db: PlatformDb, projectId: string): Promise<{ pageId: string; url: string }[]> {
+  const { rows } = await db.query<{ id: string; source_url: string }>(
+    `SELECT id::text, source_url FROM rag_documents WHERE project_id = $1 AND status NOT IN ('tombstoned', 'superseded') ORDER BY id`,
+    [projectId],
+  )
+  return rows.map((r) => ({ pageId: r.id, url: r.source_url }))
+}
+
+/** Current versions of the given pages of one website. */
+export async function currentPages(db: PlatformDb, projectId: string, ids: string[]): Promise<ExportPage[]> {
+  const { rows } = await db.query<ExportRow>(`${EXPORT_SELECT} WHERE d.project_id = $1 AND d.id = ANY($2::bigint[]) AND v.version = d.current_version ORDER BY d.id`, [
+    projectId,
+    ids,
+  ])
+  return rows.map(toExport)
+}
+
+/** Every page of a website with its URL (exclusion matching). */
+export async function pageUrls(db: PlatformDb, projectId: string): Promise<{ pageId: string; url: string }[]> {
+  const { rows } = await db.query<{ id: string; normalized_url: string }>(`SELECT id::text, normalized_url FROM rag_documents WHERE project_id = $1`, [projectId])
+  return rows.map((r) => ({ pageId: r.id, url: r.normalized_url }))
+}
+
+/**
+ * Deletes pages with their versions, chunks and vectors. A crawled copy that one of them superseded comes back for
+ * re-indexing (as when a CMS record is removed).
+ */
+export async function deletePages(db: PlatformDb, projectId: string, ids: string[]): Promise<number> {
+  if (ids.length === 0) return 0
+  await db.query(
+    `UPDATE rag_documents SET status = 'pending', superseded_by = NULL, updated_at = now()
+     WHERE project_id = $1 AND superseded_by = ANY($2::bigint[]) AND NOT (id = ANY($2::bigint[]))`,
+    [projectId, ids],
+  )
+  await db.query(`UPDATE rag_documents SET superseded_by = NULL WHERE project_id = $1 AND superseded_by = ANY($2::bigint[])`, [projectId, ids])
+  const r = await db.query(`DELETE FROM rag_documents WHERE project_id = $1 AND id = ANY($2::bigint[])`, [projectId, ids])
+  return r.rowCount ?? 0
+}
+
+/** Retention (PLAN_V2 §7): versions older than each website's limit go; the current and live versions always stay. */
+export async function pruneVersions(db: PlatformDb): Promise<number> {
+  const r = await db.query(
+    `DELETE FROM rag_document_versions v USING rag_documents d, rag_websites w
+     WHERE v.project_id = d.project_id AND v.document_id = d.id AND w.project_id = d.project_id
+       AND v.version <> d.current_version AND v.version IS DISTINCT FROM d.live_version
+       AND v.version <= d.current_version - coalesce((w.indexing_config->>'markdownVersionsKept')::int, 10)`,
+  )
+  return r.rowCount ?? 0
 }

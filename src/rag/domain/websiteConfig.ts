@@ -25,6 +25,10 @@ export const indexingConfigSchema = z
     /** Scheduled incremental recrawl every N hours (default 168 = weekly); 0 turns it off. */
     recrawlIntervalHours: z.number().int().min(0).max(8760).optional(),
     textSearchConfig: z.enum(['simple', 'english', 'french', 'german', 'spanish', 'italian', 'portuguese', 'dutch']).optional(),
+    /** Pages never crawled or indexed: exact URLs or path prefixes (normalised by setExclusions). */
+    excludePatterns: z.array(z.string().max(2048)).max(100).optional(),
+    /** Markdown versions kept per page (the live and current ones always stay). Default 10. */
+    markdownVersionsKept: z.number().int().min(1).max(50).optional(),
   })
   .strict()
 

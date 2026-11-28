@@ -4,19 +4,18 @@ import { embeddingProviderFor, ProviderUnavailableError, type SpaceInfo } from '
 import { chunkDocument } from '../chunking/chunker'
 import { canIndex, getOwnWebsite, type Website } from '../db/repositories/websites'
 import {
-  chunkHashes,
+  buildChunkHashes,
   chunksMissingVectors,
+  completeBuild,
   completeReembedIfReady,
   getSpace,
   insertVectors,
   loadDocumentForIndex,
-  markIndexed,
   markIndexFailure,
   recordUsage,
   releaseIndexClaim,
-  replaceChunks,
   reuseVectorsByHash,
-  vectorsOfDocument,
+  startBuild,
   type ChunkToEmbed,
 } from '../db/repositories/chunks'
 import { withProjectTx } from '../db/tx'
@@ -25,16 +24,17 @@ import { log } from '../logging/logger'
 import { createProjectContext, type ProjectContext } from '../tenancy/context'
 
 /**
- * Indexing jobs (section 8): pending document → chunks → vectors → indexed. Each step is resumable:
+ * Indexing jobs (section 8, PLAN_V2 §8): pending document → a new generation of chunks → vectors → live. Each step
+ * is resumable:
  *
- * 1. Chunk the document and store the chunks (vectors of unchanged chunks are carried over by content hash, and
- *    exact duplicates elsewhere in the project are reused instead of re-embedded).
- * 2. Embed the chunks still missing a vector, one batch at a time, within the platform-wide provider budget. Each
- *    batch is saved as it completes, so a budget pause or a crash never repeats paid work.
+ * 1. Chunk the document's current version into a new generation (or resume an unfinished build of that version).
+ * 2. Embed the chunks still missing a vector, one batch at a time, within the platform-wide provider budget. Vectors
+ *    of identical text already stored in this project are reused first, so unchanged chunks cost nothing. Each batch
+ *    is saved as it completes, so a budget pause or a crash never repeats paid work.
  * 3. When every chunk has a vector in the project's active space (and the re-embed target, during a model change),
- *    mark the document indexed, but only if it still has the content that was chunked.
+ *    the generation goes live in one transaction and the previous one is deleted.
  *
- * The document stays out of search (status 'pending') until step 3.
+ * Until step 3 the previous generation keeps answering searches, so a changed page never drops out of search.
  */
 
 export type IndexDeps = { queue: JobQueue; maxAttempts?: number; batchesPerTask?: number }
@@ -121,7 +121,7 @@ export async function handleDocIndex(data: JobPayloads['doc.index'], deps: Index
   const ctx = systemContext(data.projectId, 'doc.index')
   const maxAttempts = deps.maxAttempts ?? MAX_ATTEMPTS
 
-  // 1. Re-check, chunk, store chunks (carrying over unchanged vectors).
+  // 1. Re-check, then resume this version's unfinished build or start a new generation.
   const prepared = await withProjectTx(ctx, async (db) => {
     const client = await getOwnWebsite(db)
     const doc = await loadDocumentForIndex(db, data.documentId, { forUpdate: true })
@@ -129,33 +129,18 @@ export async function handleDocIndex(data: JobPayloads['doc.index'], deps: Index
       if (doc) await releaseIndexClaim(db, doc.id)
       return null
     }
-    return { client, doc }
+    const chunks = chunkDocument({ title: doc.title, body: doc.body })
+    const want = chunks.map((c) => c.contentHash.toString('hex'))
+    const have = doc.buildVersion === doc.currentVersion ? await buildChunkHashes(db, doc) : []
+    const resumable = doc.buildGeneration !== null && have.length === want.length && have.every((h, i) => h === want[i])
+    const generation = resumable ? doc.buildGeneration! : await startBuild(db, doc, chunks, textSearchConfigFor(client, doc.language))
+    return { client, doc, generation }
   })
   if (!prepared) return 'skipped'
-  const { client, doc } = prepared
+  const { client, doc, generation } = prepared
 
   try {
     const spaces = await spacesFor(ctx, client)
-    const chunks = chunkDocument({ title: doc.title, body: doc.body })
-    await withProjectTx(ctx, async (db) => {
-      const current = await chunkHashes(db, doc.id)
-      const next = chunks.map((c) => c.contentHash.toString('hex'))
-      if (current.length === next.length && current.every((h, i) => h === next[i])) return // already chunked (resumed task)
-      const carried = new Map<number, Map<string, string>>()
-      for (const s of spaces) carried.set(s.id, await vectorsOfDocument(db, s, doc.id))
-      const ids = await replaceChunks(db, doc, chunks, textSearchConfigFor(client, doc.language))
-      for (const s of spaces) {
-        const old = carried.get(s.id)!
-        await insertVectors(
-          db,
-          s,
-          ids.flatMap((id, i) => {
-            const v = old.get(chunks[i]!.contentHash.toString('hex'))
-            return v ? [{ chunkId: id, vector: v }] : []
-          }),
-        )
-      }
-    })
 
     // 2. Embed what is missing, per space.
     for (const space of spaces) {
@@ -167,11 +152,12 @@ export async function handleDocIndex(data: JobPayloads['doc.index'], deps: Index
       }
     }
 
-    // 3. Done, if the document didn't change meanwhile (if it did, it is still pending and will be re-run).
+    // 3. The new generation goes live, if the document didn't change meanwhile (if it did, it stays pending and the
+    //    next run builds the newer version; unchanged chunks keep their vectors).
     const ok = await withProjectTx(ctx, async (db) => {
-      const indexed = await markIndexed(db, doc.id, doc.contentHash)
-      if (!indexed) await releaseIndexClaim(db, doc.id)
-      return indexed
+      const live = await completeBuild(db, doc.id, generation)
+      if (!live) await releaseIndexClaim(db, doc.id)
+      return live
     })
     return ok ? 'indexed' : 'skipped'
   } catch (err) {

@@ -1,10 +1,12 @@
 import { Readability } from '@mozilla/readability'
 import { parseHTML } from 'linkedom'
 
+import { escapeInline, link, linkTarget, MAX_TABLE_ROWS, renderBlocks, type Block, type ListItem } from '../markdown/render'
 import { normalizeCrawlUrl } from './urls'
 
 /**
- * HTML → clean, structured text plus metadata (section 6, step 6). No script ever runs: linkedom only builds a DOM.
+ * HTML → clean Markdown (`rag-md/1`, see markdown/render.ts) plus metadata (section 6, step 6). No script ever runs:
+ * linkedom only builds a DOM.
  *
  * Hidden content is removed BEFORE main-content extraction, because text a visitor can't see is a classic
  * prompt-injection carrier: elements marked hidden/aria-hidden, inline styles that hide or shrink text off-screen,
@@ -33,7 +35,6 @@ export type ExtractedPage = {
 
 export const MAX_BODY_CHARS = 1_000_000
 const MAX_LINKS = 2_000
-const MAX_TABLE_ROWS = 300
 
 const REMOVE_TAGS = 'script, style, noscript, template, iframe, frame, frameset, object, embed, applet, svg, canvas, math, form, button, input, select, textarea, dialog, link, meta, base'
 const REMOVE_HIDDEN = '[hidden], [aria-hidden="true"], [inert]'
@@ -85,16 +86,59 @@ function stripHidden(root: DomElement): void {
 }
 
 const BLOCK_TAGS = new Set([
-  'address', 'article', 'aside', 'blockquote', 'body', 'dd', 'details', 'div', 'dl', 'dt', 'fieldset', 'figcaption', 'figure',
-  'footer', 'header', 'hr', 'main', 'nav', 'ol', 'p', 'section', 'summary', 'ul', 'caption',
+  'address', 'article', 'aside', 'body', 'dd', 'details', 'div', 'dl', 'dt', 'fieldset', 'figcaption', 'figure',
+  'footer', 'header', 'hr', 'main', 'nav', 'p', 'section', 'summary', 'caption',
 ])
 
-type Block = { kind: 'heading' | 'para' | 'item' | 'table' | 'pre'; text: string }
+/** Plain inline text of a subtree, escaped for Markdown (headings, table cells use it unescaped). */
+const plainText = (n: DomNode) => cleanText(n.textContent ?? '').replace(/\s+/g, ' ').trim()
 
-const inlineText = (n: DomNode) => cleanText(n.textContent ?? '').replace(/\s+/g, ' ').trim()
+/**
+ * Inline Markdown of a subtree: escaped text, line breaks, and links to absolute http(s) URLs (relative ones are
+ * resolved against `base`). Nested lists are left to the list walker.
+ */
+function inlineMarkdown(node: DomNode, base: string | null, opts: { skipLists?: boolean } = {}): string {
+  if (node.nodeType === 3) return escapeInline(node.textContent ?? '')
+  if (node.nodeType !== 1) return ''
+  const el = node as DomElement
+  const tag = el.tagName.toLowerCase()
+  if (tag === 'br') return '\n'
+  if (opts.skipLists && (tag === 'ul' || tag === 'ol')) return ''
+  const inner = Array.from(el.childNodes, (c) => inlineMarkdown(c, base, opts)).join('')
+  if (tag === 'a') {
+    const href = el.getAttribute('href') ?? ''
+    const target = linkTarget(base ? normalizeCrawlUrl(href, base) : normalizeCrawlUrl(href))
+    const text = inner.replace(/\s+/g, ' ').trim()
+    return target && text && !text.includes('](') ? link(text, target) : inner
+  }
+  return BLOCK_TAGS.has(tag) || tag === 'li' ? `\n${inner}\n` : inner
+}
 
-/** Walks rendered-order DOM into blocks: headings as `#`, list items as `-`/`1.`, tables as `a | b` rows. */
-function toBlocks(root: DomNode): Block[] {
+const oneLine = (s: string) => cleanText(s).replace(/\s+/g, ' ').trim()
+
+/** Items of a list and of the lists nested in its items, with their depth and marker. */
+function listItems(list: DomElement, base: string | null, depth: number, out: ListItem[]): void {
+  const ordered = list.tagName.toLowerCase() === 'ol'
+  let n = 0
+  for (const child of Array.from(list.childNodes)) {
+    if (child.nodeType !== 1 || (child as DomElement).tagName.toLowerCase() !== 'li') continue
+    const li = child as DomElement
+    const text = oneLine(inlineMarkdown(li, base, { skipLists: true }))
+    if (text) out.push({ depth, marker: ordered ? `${++n}.` : '-', text })
+    const nested = (node: DomNode) => {
+      for (const c of Array.from(node.childNodes)) {
+        if (c.nodeType !== 1) continue
+        const t = (c as DomElement).tagName.toLowerCase()
+        if (t === 'ul' || t === 'ol') listItems(c as DomElement, base, depth + 1, out)
+        else nested(c)
+      }
+    }
+    nested(li)
+  }
+}
+
+/** Walks rendered-order DOM into Markdown blocks (see markdown/render.ts for the format). */
+function toBlocks(root: DomNode, base: string | null): Block[] {
   const blocks: Block[] = []
   let inline = ''
   const flush = () => {
@@ -102,9 +146,9 @@ function toBlocks(root: DomNode): Block[] {
     if (t) blocks.push({ kind: 'para', text: t })
     inline = ''
   }
-  const walk = (node: DomNode, ordered: { n: number } | null) => {
+  const walk = (node: DomNode) => {
     if (node.nodeType === 3) {
-      inline += node.textContent ?? ''
+      inline += escapeInline(node.textContent ?? '')
       return
     }
     if (node.nodeType !== 1) return
@@ -112,29 +156,40 @@ function toBlocks(root: DomNode): Block[] {
     const tag = el.tagName.toLowerCase()
     if (/^h[1-6]$/.test(tag)) {
       flush()
-      const t = inlineText(el)
-      if (t) blocks.push({ kind: 'heading', text: `${'#'.repeat(Number(tag[1]))} ${t}` })
+      const t = plainText(el)
+      if (t) blocks.push({ kind: 'heading', level: Number(tag[1]), text: escapeInline(t) })
       return
     }
-    if (tag === 'li') {
+    if (tag === 'ul' || tag === 'ol') {
       flush()
-      const t = inlineText(el)
-      if (t) blocks.push({ kind: 'item', text: `${ordered ? `${++ordered.n}.` : '-'} ${t}` })
+      const items: ListItem[] = []
+      listItems(el, base, 0, items)
+      if (items.length) blocks.push({ kind: 'list', items })
       return
     }
     if (tag === 'table') {
       flush()
       const rows = Array.from(el.querySelectorAll('tr'))
         .slice(0, MAX_TABLE_ROWS)
-        .map((tr) => Array.from(tr.querySelectorAll('th, td')).map(inlineText).join(' | '))
-        .filter((r) => r.replace(/[|\s]/g, ''))
-      if (rows.length) blocks.push({ kind: 'table', text: rows.join('\n') })
+        .map((tr) => Array.from(tr.querySelectorAll('th, td')).map(plainText))
+        .filter((r) => r.some(Boolean))
+      if (rows.length) blocks.push({ kind: 'table', rows })
       return
     }
     if (tag === 'pre') {
       flush()
-      const t = cleanText(el.textContent ?? '').trim()
-      if (t) blocks.push({ kind: 'pre', text: t })
+      const t = (el.textContent ?? '').normalize('NFC').replace(INVISIBLE_RE, '').replace(/^\n+|\s+$/g, '')
+      if (t.trim()) blocks.push({ kind: 'code', text: t })
+      return
+    }
+    if (tag === 'blockquote') {
+      flush()
+      const t = cleanText(inlineMarkdown(el, base)).replace(/[ \t]*\n[ \t]*/g, '\n').replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n').trim()
+      if (t) blocks.push({ kind: 'quote', text: t })
+      return
+    }
+    if (tag === 'a') {
+      inline += inlineMarkdown(el, base)
       return
     }
     if (tag === 'br') {
@@ -143,30 +198,20 @@ function toBlocks(root: DomNode): Block[] {
     }
     const block = BLOCK_TAGS.has(tag)
     if (block) flush()
-    const listCtx = tag === 'ol' ? { n: 0 } : tag === 'ul' ? null : ordered
-    for (const child of Array.from(el.childNodes)) walk(child, listCtx)
+    for (const child of Array.from(el.childNodes)) walk(child)
     if (block) flush()
   }
-  walk(root, null)
+  walk(root)
   flush()
   return blocks
 }
 
-function joinBlocks(blocks: Block[]): string {
-  let out = ''
-  blocks.forEach((b, i) => {
-    if (i > 0) out += b.kind === 'item' && blocks[i - 1]!.kind === 'item' ? '\n' : '\n\n'
-    out += b.text
-  })
-  return out.length > MAX_BODY_CHARS ? out.slice(0, MAX_BODY_CHARS) : out
-}
-
-/** An HTML fragment (e.g. a CMS field holding HTML) → structured text, with the same hidden-content stripping. */
+/** An HTML fragment (e.g. a CMS field holding HTML) → Markdown, with the same hidden-content stripping. */
 export function htmlToText(html: string): string {
   const { document } = parseHTML(`<!doctype html><html><body>${html}</body></html>`)
   const body = (document as unknown as { body: DomElement }).body
   stripHidden(body)
-  return joinBlocks(toBlocks(body))
+  return renderBlocks(toBlocks(body, null), MAX_BODY_CHARS)
 }
 
 type StreamNode = DomNode & { nextSibling: StreamNode | null; firstChild: StreamNode | null }
@@ -297,14 +342,14 @@ export function extractPage(html: string, pageUrl: string, opts: { xRobotsTag?: 
       const { document: contentDoc } = parseHTML(`<!doctype html><html><body>${article.content}</body></html>`)
       const body = (contentDoc as unknown as { body: DomElement }).body
       stripHidden(body)
-      text = joinBlocks(toBlocks(body))
+      text = renderBlocks(toBlocks(body, base), MAX_BODY_CHARS)
     }
   } catch {
     // Fall through to the whole-body fallback.
   }
   if (!text && doc.body) {
     for (const el of Array.from(doc.body.querySelectorAll('nav, header, footer, aside, [role="navigation"], [role="banner"], [role="contentinfo"]'))) el.remove()
-    text = joinBlocks(toBlocks(doc.body))
+    text = renderBlocks(toBlocks(doc.body, base), MAX_BODY_CHARS)
   }
 
   return { title: title?.slice(0, 1000) ?? null, language, canonical, noindex, nofollow, text, links, meta }

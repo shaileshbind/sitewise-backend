@@ -131,7 +131,7 @@ describe('extractPage', () => {
     expect(r.text).toContain('## Sizes')
     expect(r.text).toContain('- Small\n- Large')
     expect(r.text).toContain('1. Order\n2. Install')
-    expect(r.text).toContain('Size | Price\nSmall | $10')
+    expect(r.text).toContain('| Size | Price |\n| --- | --- |\n| Small | $10 |')
     expect(r.text).not.toContain('© Acme')
     expect(r.language).toBe('en-GB')
     expect(r.title).toBe('Widgets | Acme')

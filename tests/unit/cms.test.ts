@@ -29,7 +29,7 @@ describe('rich text flattening', () => {
       ),
     ])
     expect(out).toBe(
-      ['## Pricing', 'Plans start at $10\nper month.', '- Basic\n- Nested\n- Pro\n1. Sign up\n2. Pay', '> Great value', 'Plan | Price\nPro | $20'].join('\n\n'),
+      ['## Pricing', 'Plans start at $10\nper month.', '- Basic\n- Nested\n- Pro\n1. Sign up\n2. Pay', '> Great value', '| Plan | Price |\n| --- | --- |\n| Pro | $20 |'].join('\n\n'),
     )
   })
 

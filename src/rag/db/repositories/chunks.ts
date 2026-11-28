@@ -71,6 +71,10 @@ export type DocumentForIndex = {
   language: string | null
   contentHash: Buffer
   indexAttempts: number
+  currentVersion: number
+  liveGeneration: number | null
+  buildGeneration: number | null
+  buildVersion: number | null
 }
 
 export async function loadDocumentForIndex(db: ProjectDb, documentId: string, opts: { forUpdate?: boolean } = {}): Promise<DocumentForIndex | null> {
@@ -84,8 +88,13 @@ export async function loadDocumentForIndex(db: ProjectDb, documentId: string, op
     language: string | null
     content_hash: Buffer
     index_attempts: number
+    current_version: number
+    live_generation: number | null
+    build_generation: number | null
+    build_version: number | null
   }>(
-    `SELECT id::text, status, title, body, source_type, source_url, language, content_hash, index_attempts
+    `SELECT id::text, status, title, body, source_type, source_url, language, content_hash, index_attempts,
+            current_version, live_generation, build_generation, build_version
      FROM rag_documents WHERE project_id = $1 AND id = $2 ${opts.forUpdate ? 'FOR UPDATE' : ''}`,
     [db.ctx.projectId, documentId],
   )
@@ -101,62 +110,67 @@ export async function loadDocumentForIndex(db: ProjectDb, documentId: string, op
         language: r.language,
         contentHash: r.content_hash,
         indexAttempts: r.index_attempts,
+        currentVersion: r.current_version,
+        liveGeneration: r.live_generation,
+        buildGeneration: r.build_generation,
+        buildVersion: r.build_version,
       }
     : null
 }
 
-/** Current chunk hashes of a document, in order (to detect "nothing to change"). */
-export async function chunkHashes(db: ProjectDb, documentId: string): Promise<string[]> {
+/** Chunk hashes of the document's unfinished build, in order (to resume it instead of starting over). */
+export async function buildChunkHashes(db: ProjectDb, doc: DocumentForIndex): Promise<string[]> {
+  if (doc.buildGeneration === null) return []
   const { rows } = await db.query<{ h: string }>(
-    `SELECT encode(content_hash, 'hex') AS h FROM rag_document_chunks WHERE project_id = $1 AND document_id = $2 ORDER BY chunk_index`,
-    [db.ctx.projectId, documentId],
+    `SELECT encode(content_hash, 'hex') AS h FROM rag_document_chunks WHERE project_id = $1 AND document_id = $2 AND generation = $3 ORDER BY chunk_index`,
+    [db.ctx.projectId, doc.id, doc.buildGeneration],
   )
   return rows.map((r) => r.h)
 }
 
-/** Vectors of this document's current chunks, by content hash, so a re-index can keep the ones that didn't change. */
-export async function vectorsOfDocument(db: ProjectDb, space: SpaceInfo, documentId: string): Promise<Map<string, string>> {
-  const t = assertSpaceTable(space.tableName)
-  const { rows } = await db.query<{ h: string; v: string }>(
-    `SELECT DISTINCT ON (c.content_hash) encode(c.content_hash, 'hex') AS h, v.embedding::text AS v
-     FROM rag_document_chunks c JOIN ${t} v ON v.project_id = c.project_id AND v.chunk_id = c.id
-     WHERE c.project_id = $1 AND c.document_id = $2 AND v.model_version = $3`,
-    [db.ctx.projectId, documentId, space.modelVersion],
-  )
-  return new Map(rows.map((r) => [r.h, r.v]))
-}
-
-/** Replaces a document's chunks. Vectors cascade away with the old chunks. Returns the new chunk IDs in order. */
-export async function replaceChunks(
-  db: ProjectDb,
-  doc: DocumentForIndex,
-  chunks: Chunk[],
-  tsConfig: string,
-): Promise<string[]> {
-  await db.query(`DELETE FROM rag_document_chunks WHERE project_id = $1 AND document_id = $2`, [db.ctx.projectId, doc.id])
-  if (chunks.length === 0) return []
-  const { rows } = await db.query<{ id: string }>(
-    `INSERT INTO rag_document_chunks (project_id, document_id, chunk_index, content, heading_context, title, source_type, source_url,
-                                      content_hash, token_estimate, ts_config)
-     SELECT $1, $2, u.idx, u.content, nullif(u.heading, ''), $3, $4, $5, u.hash, u.tokens, $6::regconfig
-     FROM unnest($7::int[], $8::text[], $9::text[], $10::bytea[], $11::int[]) AS u(idx, content, heading, hash, tokens)
-     ORDER BY u.idx
-     RETURNING id::text`,
-    [
-      db.ctx.projectId,
-      doc.id,
-      doc.title,
-      doc.sourceType,
-      doc.sourceUrl,
-      tsConfig,
-      chunks.map((c) => c.index),
-      chunks.map((c) => c.content),
-      chunks.map((c) => c.headingContext),
-      chunks.map((c) => c.contentHash),
-      chunks.map((c) => c.tokenEstimate),
-    ],
-  )
-  return rows.map((r) => r.id)
+/**
+ * Starts a new index generation for the document's current version (ADR-045). Chunks of earlier unfinished builds
+ * are dropped; the live generation stays and keeps serving searches; the new chunks are stored under the next
+ * generation number and the build is recorded on the document. Vectors are filled afterwards, reusing stored ones
+ * by content hash (reuseVectorsByHash), so unchanged chunks cost no provider call. Returns the generation.
+ */
+export async function startBuild(db: ProjectDb, doc: DocumentForIndex, chunks: Chunk[], tsConfig: string): Promise<number> {
+  await db.query(`DELETE FROM rag_document_chunks WHERE project_id = $1 AND document_id = $2 AND generation IS DISTINCT FROM $3`, [
+    db.ctx.projectId,
+    doc.id,
+    doc.liveGeneration,
+  ])
+  // Numbers only go up (a discarded build's number is never reused), so a stale task can't mistake a new build for its own.
+  const generation = Math.max(doc.liveGeneration ?? 0, doc.buildGeneration ?? 0) + 1
+  if (chunks.length) {
+    await db.query(
+      `INSERT INTO rag_document_chunks (project_id, document_id, generation, chunk_index, content, heading_context, title, source_type, source_url,
+                                        content_hash, token_estimate, ts_config)
+       SELECT $1, $2, $3, u.idx, u.content, nullif(u.heading, ''), $4, $5, $6, u.hash, u.tokens, $7::regconfig
+       FROM unnest($8::int[], $9::text[], $10::text[], $11::bytea[], $12::int[]) AS u(idx, content, heading, hash, tokens)
+       ORDER BY u.idx`,
+      [
+        db.ctx.projectId,
+        doc.id,
+        generation,
+        doc.title,
+        doc.sourceType,
+        doc.sourceUrl,
+        tsConfig,
+        chunks.map((c) => c.index),
+        chunks.map((c) => c.content),
+        chunks.map((c) => c.headingContext),
+        chunks.map((c) => c.contentHash),
+        chunks.map((c) => c.tokenEstimate),
+      ],
+    )
+  }
+  await db.query(`UPDATE rag_documents SET build_generation = $3, build_version = current_version WHERE project_id = $1 AND id = $2`, [
+    db.ctx.projectId,
+    doc.id,
+    generation,
+  ])
+  return generation
 }
 
 /** Stores vectors (pgvector text form) for chunks of the context project. */
@@ -206,14 +220,21 @@ export async function chunksMissingVectors(db: ProjectDb, space: SpaceInfo, docu
   return rows.map((r) => ({ id: r.id, text: embedTextOf(r), tokens: r.token_estimate }))
 }
 
-/** Finishes indexing if the document is still pending with the content we chunked. */
-export async function markIndexed(db: ProjectDb, documentId: string, expectedHash: Buffer): Promise<boolean> {
+/**
+ * Makes a finished build live, in one transaction: the document switches to the new generation and the chunks of
+ * every other generation go (their vectors cascade). Only if the build is still the document's latest content; a
+ * document that changed meanwhile stays pending and its next run builds the newer version.
+ */
+export async function completeBuild(db: ProjectDb, documentId: string, generation: number): Promise<boolean> {
   const { rowCount } = await db.query(
-    `UPDATE rag_documents SET status = 'indexed', last_indexed_at = now(), index_claimed_at = NULL, index_attempts = 0, error = NULL, updated_at = now()
-     WHERE project_id = $1 AND id = $2 AND status = 'pending' AND content_hash = $3`,
-    [db.ctx.projectId, documentId, expectedHash],
+    `UPDATE rag_documents SET live_generation = build_generation, live_version = build_version, build_generation = NULL, build_version = NULL,
+       status = 'indexed', last_indexed_at = now(), index_claimed_at = NULL, index_attempts = 0, error = NULL, updated_at = now()
+     WHERE project_id = $1 AND id = $2 AND status = 'pending' AND build_generation = $3 AND build_version = current_version`,
+    [db.ctx.projectId, documentId, generation],
   )
-  return (rowCount ?? 0) > 0
+  if (!rowCount) return false
+  await db.query(`DELETE FROM rag_document_chunks WHERE project_id = $1 AND document_id = $2 AND generation <> $3`, [db.ctx.projectId, documentId, generation])
+  return true
 }
 
 /** A failed attempt: retried later (the claim expires) until `maxAttempts`, then the document is marked failed. */
@@ -255,7 +276,7 @@ export async function completeReembedIfReady(db: ProjectDb, target: SpaceInfo): 
 
 export async function requestReindex(db: PlatformDb, projectId: string, documentId?: string): Promise<number> {
   const r = await db.query(
-    `UPDATE rag_documents SET status = 'pending', index_attempts = 0, index_claimed_at = NULL, error = NULL, updated_at = now()
+    `UPDATE rag_documents SET status = 'pending', index_attempts = 0, index_claimed_at = NULL, error = NULL, build_version = NULL, updated_at = now()
      WHERE project_id = $1 AND ($2::bigint IS NULL OR id = $2) AND status IN ('indexed', 'failed', 'pending')`,
     [projectId, documentId ?? null],
   )
@@ -278,7 +299,12 @@ export async function recordUsage(
 
 export async function indexStatus(db: PlatformDb, projectId: string) {
   const docs = await db.query<{ status: string; n: number }>(`SELECT status, count(*)::int AS n FROM rag_documents WHERE project_id = $1 GROUP BY status`, [projectId])
-  const chunks = await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM rag_document_chunks WHERE project_id = $1`, [projectId])
+  // Live chunks only: an unfinished build's chunks don't serve searches yet.
+  const chunks = await db.query<{ n: number }>(
+    `SELECT count(*)::int AS n FROM rag_document_chunks c JOIN rag_documents d ON d.project_id = c.project_id AND d.id = c.document_id
+     WHERE c.project_id = $1 AND c.generation = d.live_generation`,
+    [projectId],
+  )
   const client = await db.query<{ active_embedding_space: number; reembed_target_space: number | null }>(
     `SELECT active_embedding_space, reembed_target_space FROM rag_websites WHERE project_id = $1`,
     [projectId],
@@ -299,7 +325,9 @@ export async function indexStatus(db: PlatformDb, projectId: string) {
 
 export async function listChunksOfDocument(db: PlatformDb, documentId: string) {
   const { rows } = await db.query<{ id: string; chunk_index: number; heading_context: string | null; content: string; token_estimate: number; ts_config: string }>(
-    `SELECT id::text, chunk_index, heading_context, content, token_estimate, ts_config::text FROM rag_document_chunks WHERE document_id = $1 ORDER BY chunk_index`,
+    `SELECT c.id::text, c.chunk_index, c.heading_context, c.content, c.token_estimate, c.ts_config::text
+     FROM rag_document_chunks c JOIN rag_documents d ON d.project_id = c.project_id AND d.id = c.document_id
+     WHERE c.document_id = $1 AND c.generation = coalesce(d.live_generation, d.build_generation) ORDER BY c.chunk_index`,
     [documentId],
   )
   return rows.map((r) => ({ id: r.id, index: r.chunk_index, headingContext: r.heading_context, content: r.content, tokenEstimate: r.token_estimate, textSearchConfig: r.ts_config }))

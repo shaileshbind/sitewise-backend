@@ -15,7 +15,8 @@ import { consumeRateLimit } from '../http/rateLimit'
 import { log } from '../logging/logger'
 import type { ProjectContext } from '../tenancy/context'
 import { finaliseAnswer, NO_ANSWER, type Citation } from './answer'
-import { hybridSearch, projectTextConfigs, selectChunks, type RetrievedChunk } from './hybrid'
+import { projectTextConfigs, selectChunks, type RetrievedChunk } from './hybrid'
+import { searchProvider } from './provider'
 import { ANSWER_JSON_SCHEMA, buildContext, systemPrompt, userPrompt } from './prompt'
 import { redactQuery } from './redact'
 
@@ -152,7 +153,7 @@ export async function retrieveForQuery(ctx: ProjectContext, client: Website, que
 
   const retrieved = await withProjectTx(ctx, async (db) => {
     const configs = await projectTextConfigs(db)
-    return hybridSearch(db, space, queryVector, query, { candidates: 40, limit: 24, textSearchConfigs: configs })
+    return searchProvider().search(db, space, queryVector, query, { candidates: 40, limit: 24, textSearchConfigs: configs })
   })
   const selected = selectChunks(retrieved, { perDocument: client.retrievalConfig.perDocumentLimit ?? 2, topK: client.retrievalConfig.topK ?? 8 })
   const threshold = client.retrievalConfig.similarityThreshold ?? null

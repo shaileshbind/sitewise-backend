@@ -67,6 +67,28 @@ export function inScope(url: string, scope: HostScope): boolean {
   }
 }
 
+/**
+ * Exclusion rules (PLAN_V2 §8): an exact page URL, or a path prefix starting with "/" (e.g. `/careers/`). Returns the
+ * rule in canonical form, or null if it is neither.
+ */
+export function normalizeExclusion(raw: string): string | null {
+  const s = raw.trim()
+  if (s.startsWith('/')) return /^\/[^\s?#]{0,500}$/.test(s) ? s : null
+  return normalizeCrawlUrl(s)
+}
+
+/** Whether a canonical page URL matches any exclusion rule. */
+export function isExcluded(url: string, rules: readonly string[] | undefined): boolean {
+  if (!rules?.length) return false
+  let path: string
+  try {
+    path = new URL(url).pathname
+  } catch {
+    return false
+  }
+  return rules.some((r) => (r.startsWith('/') ? path.startsWith(r) : r === url))
+}
+
 export function looksLikeNonHtml(url: string): boolean {
   try {
     return SKIP_EXTENSIONS.test(new URL(url).pathname)

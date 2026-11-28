@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 
-import { inHostScope, normalizeCrawlUrl, type HostScope } from '../crawler/urls'
+import { inHostScope, isExcluded, normalizeCrawlUrl, type HostScope } from '../crawler/urls'
 import { buildRecordUrl, getPath, type CmsCollectionConfig } from './config'
 import { flattenFields, scalarText } from './richText'
 
@@ -17,11 +17,11 @@ export type MappedRecord =
       metadata: Record<string, unknown>
       contentHash: Buffer
     }
-  | { ok: false; recordId: string; reason: 'unpublished' | 'no_url' | 'url_outside_site' | 'no_content' }
+  | { ok: false; recordId: string; reason: 'unpublished' | 'no_url' | 'url_outside_site' | 'no_content' | 'excluded' }
 
 const MIN_CONTENT_CHARS = 20
 
-export function mapRecord(record: Record<string, unknown> & { id: string | number }, c: CmsCollectionConfig, site: HostScope): MappedRecord {
+export function mapRecord(record: Record<string, unknown> & { id: string | number }, c: CmsCollectionConfig, site: HostScope & { exclude?: readonly string[] }): MappedRecord {
   const recordId = String(record.id)
   if (c.publication === 'status' && record._status !== 'published') return { ok: false, recordId, reason: 'unpublished' }
 
@@ -31,6 +31,7 @@ export function mapRecord(record: Record<string, unknown> & { id: string | numbe
   const url = normalizeCrawlUrl(built)
   if (!url) return { ok: false, recordId, reason: 'no_url' }
   if (!inHostScope(new URL(url).hostname, site)) return { ok: false, recordId, reason: 'url_outside_site' }
+  if (isExcluded(url, site.exclude)) return { ok: false, recordId, reason: 'excluded' }
 
   const title = scalarText(getPath(record, c.titleField))
   const body = flattenFields(c.bodyFields.map((f) => getPath(record, f)))

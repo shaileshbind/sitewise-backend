@@ -321,6 +321,7 @@ export const PROJECT_TABLES_DELETE_ORDER = [
   'rag_crawl_urls',
   'rag_crawl_jobs',
   'rag_document_chunks',
+  'rag_document_versions',
   'rag_documents',
   'rag_content_sources',
   'rag_search_logs',

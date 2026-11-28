@@ -6,6 +6,7 @@ import { enqueuePages } from '../crawler/worker'
 import { claimPendingDocuments, listSpaces } from '../db/repositories/chunks'
 import { claimRunDispatches, claimSyncRequests, insertCmsRun, pruneWebhookNonces } from '../db/repositories/cms'
 import { claimDispatches, pendingUrlIds, recoverStuckUrls, requestDispatch } from '../db/repositories/crawl'
+import { pruneVersions } from '../db/repositories/documents'
 import { pruneSearchLogs } from '../db/repositories/search'
 import { withPlatformTx } from '../db/tx'
 import { pruneRateLimits } from '../http/rateLimit'
@@ -133,7 +134,9 @@ export async function runRetention(): Promise<number> {
   return withPlatformTx(systemAdmin('retention'), (db) => pruneSearchLogs(db))
 }
 
+/** Hourly: old webhook nonces, finished rate-limit windows, and Markdown versions beyond each website's limit. */
 export async function runPrune(): Promise<number> {
   const nonces = await withPlatformTx(systemAdmin('prune'), (db) => pruneWebhookNonces(db, 3600))
-  return (await pruneRateLimits()) + nonces
+  const versions = await withPlatformTx(systemAdmin('prune'), (db) => pruneVersions(db))
+  return (await pruneRateLimits()) + nonces + versions
 }

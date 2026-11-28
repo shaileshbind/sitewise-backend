@@ -72,7 +72,7 @@ export function cmsClientFor(l: Loaded, deps: NetDeps): PayloadClient {
   })
 }
 
-const siteOf = (c: Website) => ({ host: c.websiteHost, includeSubdomains: c.includeSubdomains })
+const siteOf = (c: Website) => ({ host: c.websiteHost, includeSubdomains: c.includeSubdomains, exclude: c.indexingConfig.excludePatterns })
 
 // --- cms.sync-record (webhook) -------------------------------------------------------------------------------------
 
@@ -174,7 +174,7 @@ export async function handleCmsSyncPage(data: JobPayloads['cms.sync-page'], deps
       const mapped = mapRecord(record, collection, siteOf(loaded.client))
       if (!mapped.ok) {
         // Listed as published but not indexable: surface it so an admin can fix the field map or URL pattern.
-        if (mapped.reason !== 'unpublished') {
+        if (mapped.reason !== 'unpublished' && mapped.reason !== 'excluded') {
           failed++
           errors.push({ collection: collection.slug, recordId: mapped.recordId, reason: mapped.reason })
         }

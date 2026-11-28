@@ -8,8 +8,9 @@ import type { ProjectDb } from '../db/tx'
  * by reciprocal rank fusion (k = 60). Pure vectors miss exact names and product codes; full text misses paraphrases.
  *
  * Tenant isolation, layer 3: `project_id = $1` filters every relation inside the statement (and RLS filters again).
- * Vectors of other clients are never fetched, so nothing is filtered in memory. Only documents in status 'indexed'
- * count, and only the project's active embedding space is read, so vectors from two models never mix.
+ * Vectors of other clients are never fetched, so nothing is filtered in memory. Only the live generation of each page
+ * counts (a page being re-indexed keeps answering from its previous version; removed and superseded pages don't),
+ * and only the project's active embedding space is read, so vectors from two models never mix.
  *
  * pgvector 0.8 iterative index scans keep a restrictive project filter from starving the HNSW result
  * (relaxed_order, re-sorted in the outer query; max_scan_tuples bounds the work).
@@ -70,7 +71,8 @@ SELECT c.id::text AS chunk_id, c.document_id::text AS document_id, c.content, c.
        1 - vec.dist AS similarity, kw.rank AS keyword_rank, f.rrf
 FROM fused f
 JOIN rag_document_chunks c ON c.project_id = $1 AND c.id = f.chunk_id
-JOIN rag_documents d ON d.project_id = $1 AND d.id = c.document_id AND d.status = 'indexed'
+JOIN rag_documents d ON d.project_id = $1 AND d.id = c.document_id
+  AND c.generation = d.live_generation AND d.status IN ('indexed', 'pending', 'failed')
 LEFT JOIN vec ON vec.chunk_id = f.chunk_id
 LEFT JOIN kw ON kw.chunk_id = f.chunk_id
 ORDER BY f.rrf DESC, c.id

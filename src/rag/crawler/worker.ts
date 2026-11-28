@@ -31,7 +31,7 @@ import { createProjectContext, type ProjectContext } from '../tenancy/context'
 import { extractPage } from './extract'
 import { parseRobots, productToken, type RobotsRules } from './robots'
 import { MAX_SITEMAP_FILES, MAX_SITEMAP_URLS, parseSitemap } from './sitemap'
-import { inHostScope, looksLikeNonHtml, normalizeCrawlUrl, type HostScope } from './urls'
+import { inHostScope, isExcluded, looksLikeNonHtml, normalizeCrawlUrl, type HostScope } from './urls'
 
 /**
  * Crawl job handlers (section 6). Each task is small and resumable: `crawl.plan` reads robots.txt and sitemaps and
@@ -178,7 +178,7 @@ export async function handleCrawlPlan(data: JobPayloads['crawl.plan'], deps: Cra
         }
         for (const entry of parsed.urls) {
           const n = normalizeCrawlUrl(entry.loc, sm)
-          if (!n || !inHostScope(new URL(n).hostname, scope) || looksLikeNonHtml(n) || !rules.isAllowed(n)) continue
+          if (!n || !inHostScope(new URL(n).hostname, scope) || looksLikeNonHtml(n) || !rules.isAllowed(n) || isExcluded(n, client.indexingConfig.excludePatterns)) continue
           seeds.push({ url: n, depth: 0, discoveredFrom: 'sitemap', sitemapLastmod: entry.lastmod })
         }
       } catch (err) {
@@ -246,7 +246,8 @@ export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: Cra
       if (!rl.allowed) return { kind: 'requeue', delaySeconds: rl.retryAfterSeconds, attempts: url.attempts - 1, refund: true }
     }
 
-    // 3. robots.txt.
+    // 3. Exclusion rules (an admin may have added one mid-crawl), then robots.txt.
+    if (isExcluded(url.url, client.indexingConfig.excludePatterns)) return { kind: 'finish', status: 'skipped', error: 'excluded by rule', depth: url.depth }
     const rules = robotsFor(job, userAgent)
     if (!rules.isAllowed(url.url)) return { kind: 'finish', status: 'blocked', error: 'disallowed by robots.txt', depth: url.depth }
 
@@ -275,6 +276,7 @@ export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: Cra
       const scope = scopeOf(client)
       const finalUrl = normalizeCrawlUrl(res.url) ?? url.url
       const key = page.canonical && inHostScope(new URL(page.canonical).hostname, scope) ? page.canonical : finalUrl
+      if (isExcluded(key, client.indexingConfig.excludePatterns)) return { kind: 'finish', status: 'skipped', httpStatus: res.status, finalUrl: res.url, error: 'excluded by rule', depth: url.depth }
 
       const documentId = await withProjectTx(ctx, async (db) => {
         const sourceId = await ensureWebsiteSource(db, job.projectId)
@@ -347,7 +349,7 @@ export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: Cra
       const rules = robotsFor(locked, userAgent)
       const scope = scopeOf(client)
       const candidates = outcome.links
-        .filter((l) => inHostScope(new URL(l).hostname, scope) && !looksLikeNonHtml(l) && rules.isAllowed(l))
+        .filter((l) => inHostScope(new URL(l).hostname, scope) && !looksLikeNonHtml(l) && rules.isAllowed(l) && !isExcluded(l, client.indexingConfig.excludePatterns))
         .map((l) => ({ url: l, depth: outcome.depth + 1, discoveredFrom: 'link' as const }))
       added = (await addToFrontier(db, locked, candidates)).added
     }

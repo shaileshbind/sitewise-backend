@@ -1,11 +1,14 @@
 import { createHash } from 'node:crypto'
 
+import { plainText, splitBlocks } from '../markdown/parse'
+
 /**
  * Document text → retrieval chunks (section 8). Pure and deterministic: the same document always yields the same
  * chunks and hashes, so unchanged chunks reuse their stored vectors.
  *
- * Input is the structured text the crawler and CMS connector produce: blocks separated by blank lines, headings as
- * `#`…`######`, list items as `-`/`1.`, table rows as `a | b`.
+ * Input is page Markdown (`rag-md/1`, markdown/render.ts), or v1's structured text (tables as `a | b` rows). Blocks
+ * are split at blank lines with fenced code kept whole; headings are recognised before escapes are undone, so an
+ * escaped `\#` in running text is never a heading; chunk text has link targets removed (markdown/parse.ts).
  *
  * Defaults (ADR-019): target 350 tokens, hard max 512, overlap 50, min 40. About 300–500 tokens keeps a chunk to one
  * sub-topic, so citations stay precise and the context budget fits several sources, while leaving headroom under
@@ -36,26 +39,31 @@ export function estimateTokens(text: string): number {
 const sentenceSegmenter = new Intl.Segmenter(undefined, { granularity: 'sentence' })
 const sentences = (text: string) => [...sentenceSegmenter.segment(text)].map((s) => s.segment.trim()).filter(Boolean)
 
-const isTable = (block: string) => block.split('\n').every((l) => l.includes(' | ')) && block.includes('\n')
-const isList = (block: string) => block.split('\n').every((l) => /^(-|\d+\.) /.test(l))
+/** A GFM table (`| a | b |` lines), or v1's `a | b` rows. */
+const isTable = (block: string) => block.includes('\n') && (block.split('\n').every((l) => l.trimStart().startsWith('|')) || block.split('\n').every((l) => l.includes(' | ')))
+const isList = (block: string) => block.split('\n').every((l) => /^\s*(-|\d+\.) /.test(l))
+/** Header lines repeated in every piece of a split table: the header row, plus the GFM separator row if present. */
+const tableHeader = (lines: string[]) => (lines.length > 1 && /^\|?\s*:?-{3,}/.test(lines[1]!.trim()) ? 2 : 1)
 const HEADING = /^(#{1,6}) (.+)$/
 
 /** Splits one oversized block into pieces that each fit `max`, keeping structure where it can. */
 function splitBlock(block: string, max: number): string[] {
   if (estimateTokens(block) <= max) return [block]
   if (isTable(block)) {
-    // Rows in groups, each group repeating the header row so it stays readable on its own.
-    const [header, ...rows] = block.split('\n')
+    // Rows in groups, each group repeating the header so it stays readable on its own.
+    const all = block.split('\n')
+    const header = all.slice(0, tableHeader(all))
+    const rows = all.slice(header.length)
     const pieces: string[] = []
     let cur: string[] = []
     for (const row of rows) {
-      if (cur.length && estimateTokens([header, ...cur, row].join('\n')) > max) {
-        pieces.push([header, ...cur].join('\n'))
+      if (cur.length && estimateTokens([...header, ...cur, row].join('\n')) > max) {
+        pieces.push([...header, ...cur].join('\n'))
         cur = []
       }
       cur.push(row)
     }
-    if (cur.length) pieces.push([header, ...cur].join('\n'))
+    if (cur.length) pieces.push([...header, ...cur].join('\n'))
     return pieces.flatMap((p) => (estimateTokens(p) > max ? hardSplit(p, max) : [p]))
   }
   const units = isList(block) ? block.split('\n') : sentences(block)
@@ -118,18 +126,18 @@ export function chunkDocument(doc: { title: string | null; body: string }, optio
     cur = null
   }
 
-  for (const raw of doc.body.split(/\n{2,}/)) {
-    const block = raw.trim()
-    if (!block) continue
-    const h = HEADING.exec(block)
-    if (h && !block.includes('\n')) {
+  for (const raw of splitBlocks(doc.body)) {
+    const h = HEADING.exec(raw)
+    if (h && !raw.includes('\n')) {
       flush()
       const level = h[1]!.length
       headingPath.length = level - 1
-      headingPath[level - 1] = h[2]!.trim()
+      headingPath[level - 1] = plainText(h[2]!).trim()
       section++
       continue
     }
+    const block = plainText(raw)
+    if (!block.trim()) continue
     // Oversized blocks are cut at the target size, leaving room for overlap below the hard maximum.
     for (const piece of estimateTokens(block) > o.maxTokens ? splitBlock(block, o.targetTokens) : [block]) {
       if (!cur) cur = { parts: [], heading: context(), section }
