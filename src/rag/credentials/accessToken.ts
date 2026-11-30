@@ -91,8 +91,10 @@ export type TokenCheck = { ok: true; payload: AccessTokenPayload } | { ok: false
 export function verifyAccessToken(raw: string, nowSeconds = Math.floor(Date.now() / 1000)): TokenCheck {
   const m = TOKEN_RE.exec(raw)
   if (!m) return { ok: false, reason: 'malformed' }
-  const given = Buffer.from(m[2]!, 'base64url')
-  const expected = signature(m[1]!)
+  // Compared as text, so only the canonical encoding passes: the last character of a 32-byte signature carries two
+  // unused bits, and decoding first would accept up to four spellings of one signature.
+  const given = Buffer.from(m[2]!, 'utf8')
+  const expected = Buffer.from(signature(m[1]!).toString('base64url'), 'utf8')
   if (given.length !== expected.length || !timingSafeEqual(given, expected)) return { ok: false, reason: 'bad_signature' }
   let payload: AccessTokenPayload
   try {

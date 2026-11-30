@@ -42,6 +42,21 @@ describe('access tokens', () => {
     expect(verifyAccessToken(mintAccessToken({ ...ids, ttlSeconds: 60 }, 1_800_000_500).token, 1_800_000_000)).toEqual({ ok: false, reason: 'malformed' })
   })
 
+  it('only the canonical spelling of the signature passes', async () => {
+    const { mintAccessToken, verifyAccessToken } = await import('@/rag/credentials/accessToken')
+    const { token } = mintAccessToken({ ...ids, ttlSeconds: 60 }, 1_800_000_000)
+    const [head, sig] = token.split('.')
+    // The last character of 43 carries 4 bits; the other spellings of those 4 bits decode to the same bytes.
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+    const base = alphabet.indexOf(sig!.at(-1)!) & ~3
+    const variants = [0, 1, 2, 3].map((i) => `${sig!.slice(0, -1)}${alphabet[base + i]}`).filter((s) => s !== sig)
+    expect(variants).toHaveLength(3)
+    for (const v of variants) {
+      expect(Buffer.from(v, 'base64url').equals(Buffer.from(sig!, 'base64url'))).toBe(true)
+      expect(verifyAccessToken(`${head}.${v}`, 1_800_000_000)).toEqual({ ok: false, reason: 'bad_signature' })
+    }
+  })
+
   it('the same subject gives the same HMAC; different subjects differ', async () => {
     const { subjectHash } = await import('@/rag/credentials/accessToken')
     expect(subjectHash('a')).toBe(subjectHash('a'))
