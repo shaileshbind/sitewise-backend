@@ -33,6 +33,8 @@ export const indexingConfigSchema = z
     sitemapUrls: z.array(z.string().max(2048)).max(10).optional(),
     /** Exact subdomains crawled with the site, each covered by a verification (set by setCrawlRules). */
     allowedSubdomains: z.array(z.string().max(253)).max(20).optional(),
+    /** JavaScript rendering of crawled pages (ADR-064): static (default), auto (pages with almost no text), always. */
+    rendering: z.enum(['static', 'auto', 'always']).optional(),
   })
   .strict()
 

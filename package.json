@@ -43,6 +43,7 @@
     "payload": "3.93.0",
     "pg": "8.20.0",
     "pg-boss": "12.39.0",
+    "playwright-core": "1.65.0",
     "react": "19.2.6",
     "react-dom": "19.2.6",
     "robots-parser": "3.1.1",

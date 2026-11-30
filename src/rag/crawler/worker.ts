@@ -29,8 +29,9 @@ import { createSafeFetcher, FetchBlockedError, FetchFailedError, HTML_TYPES, SIT
 import type { Resolver } from '../net/websiteUrl'
 import { createProjectContext, type ProjectContext } from '../tenancy/context'
 import { VERIFICATION_PAUSE_ERROR } from '../verification/service'
-import { extractPage, type ExtractedPage } from './extract'
-import { fetchRobots, parseRobots, productToken, robotsForOrigin, type RobotsRules } from './robots'
+import type { ExtractedPage } from './extract'
+import { readFetchedPage, type Renderer } from './rendering'
+import { fetchRobots, parseRobots, robotsForOrigin, type RobotsRules } from './robots'
 import { MAX_SITEMAP_FILES, MAX_SITEMAP_URLS, parseSitemap } from './sitemap'
 import { inHostScope, isExcluded, looksLikeNonHtml, normalizeCrawlUrl, websiteScope, type HostScope } from './urls'
 
@@ -56,6 +57,8 @@ export type CrawlerDeps = {
   allowedPorts?: readonly number[]
   /** Time allowed for reading sitemaps while planning a crawl (tests shorten it). */
   planBudgetMs?: number
+  /** The worker's headless browser for websites that ask for JavaScript rendering (ADR-064); none: never rendered. */
+  renderer?: Renderer
 }
 
 const DEFAULT_MIN_DELAY_MS = 1_000
@@ -243,7 +246,17 @@ export async function storePage(
 
 type PageOutcome =
   | { kind: 'requeue'; delaySeconds: number; attempts: number; refund: boolean; error?: string }
-  | { kind: 'finish'; status: 'done' | 'unchanged' | 'skipped' | 'failed' | 'blocked' | 'gone'; httpStatus?: number; finalUrl?: string; documentId?: string | null; error?: string; links?: string[]; depth: number }
+  | {
+      kind: 'finish'
+      status: 'done' | 'unchanged' | 'skipped' | 'failed' | 'blocked' | 'gone'
+      httpStatus?: number
+      finalUrl?: string
+      documentId?: string | null
+      error?: string
+      links?: string[]
+      depth: number
+      rendered?: boolean
+    }
 
 export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: CrawlerDeps): Promise<void> {
   const ctx = systemContext(data.projectId, 'crawl.page')
@@ -317,10 +330,13 @@ export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: Cra
       if (res.status === 304) return { kind: 'finish', status: 'unchanged', httpStatus: 304, documentId: doc?.id ?? null, depth: url.depth }
       if (res.status === 404 || res.status === 410) return { kind: 'finish', status: 'gone', httpStatus: res.status, documentId: doc?.id ?? null, depth: url.depth }
 
-      const page = extractPage(res.body.toString('utf8'), res.url, { xRobotsTag: res.xRobotsTag, botToken: productToken(userAgent) })
+      // Extract, rendering the page in the browser first if the website asks for it (a note says why it wasn't).
+      const { page, rendered, note } = await readFetchedPage(res, { website: client, rules, userAgent, deps })
       const links = page.nofollow ? [] : page.links
-      if (page.noindex) return { kind: 'finish', status: 'skipped', httpStatus: res.status, finalUrl: res.url, documentId: doc?.id ?? null, error: 'noindex', links, depth: url.depth }
-      if (page.text.length < MIN_TEXT_CHARS) return { kind: 'finish', status: 'skipped', httpStatus: res.status, finalUrl: res.url, error: 'no readable content', links, depth: url.depth }
+      if (page.noindex) return { kind: 'finish', status: 'skipped', httpStatus: res.status, finalUrl: res.url, documentId: doc?.id ?? null, error: 'noindex', links, depth: url.depth, rendered }
+      if (page.text.length < MIN_TEXT_CHARS) {
+        return { kind: 'finish', status: 'skipped', httpStatus: res.status, finalUrl: res.url, error: note ? `no readable content; ${note}` : 'no readable content', links, depth: url.depth, rendered }
+      }
 
       // The document key: an in-scope canonical URL, else the URL we ended up at.
       const scope = scopeOf(client)
@@ -337,6 +353,8 @@ export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: Cra
         documentId: documentId.id,
         links,
         depth: url.depth,
+        rendered,
+        error: note ?? undefined,
       }
     } catch (err) {
       if (err instanceof FetchBlockedError) return { kind: 'finish', status: 'skipped', error: err.reason, depth: url.depth }
@@ -374,6 +392,7 @@ export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: Cra
       finalUrl: outcome.finalUrl,
       documentId: outcome.status === 'gone' ? null : (outcome.documentId ?? null),
       error: outcome.error,
+      rendered: outcome.rendered,
     })
 
     let added: string[] = []

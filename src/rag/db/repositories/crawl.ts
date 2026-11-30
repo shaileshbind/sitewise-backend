@@ -26,6 +26,8 @@ export type CrawlJob = {
   unchanged: number
   failed: number
   skipped: number
+  /** Pages whose text came from the page as rendered in the browser (ADR-064). */
+  rendered: number
   startedAt: string | null
   finishedAt: string | null
   error: string | null
@@ -49,6 +51,7 @@ type JobRow = {
   unchanged: number
   failed: number
   skipped: number
+  rendered: number
   started_at: Date | null
   finished_at: Date | null
   error: string | null
@@ -57,7 +60,7 @@ type JobRow = {
 }
 
 export const JOB_COLUMNS = `id::text, project_id, kind, state, seed_url, max_pages, max_depth, robots_status, crawl_delay_ms,
-  frontier_truncated, total, processed, unchanged, failed, skipped, started_at, finished_at, error, created_by, created_at`
+  frontier_truncated, total, processed, unchanged, failed, skipped, rendered, started_at, finished_at, error, created_by, created_at`
 
 export function toJob(r: JobRow): CrawlJob {
   return {
@@ -76,6 +79,7 @@ export function toJob(r: JobRow): CrawlJob {
     unchanged: r.unchanged,
     failed: r.failed,
     skipped: r.skipped,
+    rendered: r.rendered,
     startedAt: r.started_at?.toISOString() ?? null,
     finishedAt: r.finished_at?.toISOString() ?? null,
     error: r.error,
@@ -270,17 +274,18 @@ export async function finishUrl(
   db: ProjectDb,
   jobId: string,
   urlId: string,
-  r: { status: UrlStatus; httpStatus?: number | null; finalUrl?: string | null; documentId?: string | null; error?: string | null },
+  r: { status: UrlStatus; httpStatus?: number | null; finalUrl?: string | null; documentId?: string | null; error?: string | null; rendered?: boolean },
 ): Promise<void> {
+  const rendered = r.rendered === true
   const { rowCount } = await db.query(
-    `UPDATE rag_crawl_urls SET status = $3, http_status = $4, final_url = $5, document_id = $6, error = $7, updated_at = now()
+    `UPDATE rag_crawl_urls SET status = $3, http_status = $4, final_url = $5, document_id = $6, error = $7, rendered = $8, updated_at = now()
      WHERE project_id = $1 AND id = $2 AND status = 'fetching'`,
-    [db.ctx.projectId, urlId, r.status, r.httpStatus ?? null, r.finalUrl ?? null, r.documentId ?? null, r.error?.slice(0, 500) ?? null],
+    [db.ctx.projectId, urlId, r.status, r.httpStatus ?? null, r.finalUrl ?? null, r.documentId ?? null, r.error?.slice(0, 500) ?? null, rendered],
   )
   if (!rowCount) return
   const counter = COUNTER_FOR[r.status]
   await db.query(
-    `UPDATE rag_crawl_jobs SET processed = processed + 1 ${counter ? `, ${counter} = ${counter} + 1` : ''}, updated_at = now()
+    `UPDATE rag_crawl_jobs SET processed = processed + 1 ${counter ? `, ${counter} = ${counter} + 1` : ''}${rendered ? ', rendered = rendered + 1' : ''}, updated_at = now()
      WHERE project_id = $1 AND id = $2`,
     [db.ctx.projectId, jobId],
   )
@@ -338,7 +343,15 @@ export async function recoverStuckUrls(db: PlatformDb, olderThanSeconds: number)
   return [...seen.values()]
 }
 
-export type FrontierRow = FrontierUrl & { httpStatus: number | null; finalUrl: string | null; documentId: string | null; error: string | null; updatedAt: string; discoveredFrom: string }
+export type FrontierRow = FrontierUrl & {
+  httpStatus: number | null
+  finalUrl: string | null
+  documentId: string | null
+  error: string | null
+  updatedAt: string
+  discoveredFrom: string
+  rendered: boolean
+}
 
 export async function listFrontier(db: PlatformDb, jobId: string, f: { status?: UrlStatus; limit: number; offset: number }): Promise<{ items: FrontierRow[]; total: number }> {
   const values: unknown[] = [jobId]
@@ -362,8 +375,9 @@ export async function listFrontier(db: PlatformDb, jobId: string, f: { status?: 
     error: string | null
     updated_at: Date
     discovered_from: string
+    rendered: boolean
   }>(
-    `SELECT id::text, url, depth, status, attempts, sitemap_lastmod, http_status, final_url, document_id::text, error, updated_at, discovered_from
+    `SELECT id::text, url, depth, status, attempts, sitemap_lastmod, http_status, final_url, document_id::text, error, updated_at, discovered_from, rendered
      FROM rag_crawl_urls WHERE ${where} ORDER BY id LIMIT $${values.length - 1} OFFSET $${values.length}`,
     values,
   )
@@ -382,6 +396,7 @@ export async function listFrontier(db: PlatformDb, jobId: string, f: { status?: 
       error: r.error,
       updatedAt: r.updated_at.toISOString(),
       discoveredFrom: r.discovered_from,
+      rendered: r.rendered,
     })),
   }
 }

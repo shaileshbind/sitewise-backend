@@ -1,5 +1,6 @@
 import { getCoreEnv } from '../rag/config/env'
 import { handleCmsSyncPage, handleCmsSyncRecord } from '../rag/cms/worker'
+import { createBrowserRenderer } from '../rag/crawler/browser'
 import { handleCrawlPage, handleCrawlPlan, type CrawlerDeps } from '../rag/crawler/worker'
 import { handleDocIndex, handleReembed } from '../rag/indexing/worker'
 import { handlePageRefresh } from '../rag/sync/refresh'
@@ -45,7 +46,12 @@ async function main(): Promise<void> {
   const boss = await createBoss(env.DATABASE_URL)
   boss.on('error', (err) => log.error('queue error', { err }))
   const queue = pgBossQueue(boss)
-  const deps: CrawlerDeps = { queue }
+  // The headless browser starts on the first page that needs rendering and closes again when idle (ADR-064).
+  const renderer =
+    env.CRAWLER_RENDER_CONCURRENCY > 0
+      ? createBrowserRenderer({ concurrency: env.CRAWLER_RENDER_CONCURRENCY, userAgent: env.CRAWLER_USER_AGENT, sandbox: env.CRAWLER_RENDER_SANDBOX })
+      : undefined
+  const deps: CrawlerDeps = { queue, renderer }
 
   // One plan per website at a time, so a slow (or stalling) site can't hold both planning slots.
   await boss.work<JobPayloads['crawl.plan']>('crawl.plan', { batchSize: 1, localConcurrency: 2, groupConcurrency: 1 }, async ([job]) => {
@@ -118,12 +124,13 @@ async function main(): Promise<void> {
     stopping = true
     log.info('worker stopping', { signal })
     await boss.stop({ graceful: true, timeout: 30_000 })
+    await renderer?.close()
     await getPool().end()
     process.exit(0)
   }
   process.on('SIGINT', () => void shutdown('SIGINT'))
   process.on('SIGTERM', () => void shutdown('SIGTERM'))
-  log.info('worker started', { pageConcurrency: PAGE_CONCURRENCY, perProjectConcurrency: PER_PROJECT_CONCURRENCY })
+  log.info('worker started', { pageConcurrency: PAGE_CONCURRENCY, perProjectConcurrency: PER_PROJECT_CONCURRENCY, renderConcurrency: env.CRAWLER_RENDER_CONCURRENCY })
 }
 
 main().catch((err) => {

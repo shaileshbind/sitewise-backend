@@ -44,6 +44,13 @@ const coreSchema = z.object({
   CRAWLER_USER_AGENT: z.string().min(1).default('RagAiSearchBot/0.1'),
   CRAWLER_MAX_PAGES: intFromEnv(500, 1, 100_000),
   CRAWLER_MAX_DEPTH: intFromEnv(5, 0, 50),
+  /** Pages the worker renders at once in its headless browser, for websites that ask for it (ADR-064). 0 turns rendering off. */
+  CRAWLER_RENDER_CONCURRENCY: intFromEnv(2, 0, 8),
+  /** Chromium's own sandbox. Turn it off only where the worker's container is the isolation boundary. */
+  CRAWLER_RENDER_SANDBOX: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((v) => v === 'true'),
 })
 
 const aiSchema = z

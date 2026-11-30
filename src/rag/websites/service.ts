@@ -197,7 +197,11 @@ export async function updateWebsiteDetails(
       // Field names, plus old and new values of scope, privacy and limit fields (never prompt text).
       details: {
         fields: Object.keys(patch).filter((k) => patch[k as keyof typeof patch] !== undefined),
-        changes: changedValues(before, updated, ['websiteUrl', 'includeSubdomains', 'storeAnswers', 'logRetentionDays', 'quotaMonthlyRequests', 'quotaMonthlyTokens', 'quotaSoftPct']),
+        changes: {
+          ...changedValues(before, updated, ['websiteUrl', 'includeSubdomains', 'storeAnswers', 'logRetentionDays', 'quotaMonthlyRequests', 'quotaMonthlyTokens', 'quotaSoftPct']),
+          // Rendering runs the site's scripts in the worker's browser (ADR-064).
+          ...Object.fromEntries(Object.entries(changedValues(before.indexingConfig, updated.indexingConfig, ['rendering'])).map(([k, v]) => [`indexingConfig.${k}`, v])),
+        },
       },
     })
     return updated

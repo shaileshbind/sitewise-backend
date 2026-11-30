@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 
 import { getCoreEnv } from '../config/env'
-import { extractPage } from '../crawler/extract'
-import { productToken, robotsForOrigin } from '../crawler/robots'
+import { readFetchedPage } from '../crawler/rendering'
+import { robotsForOrigin } from '../crawler/robots'
 import { inHostScope, isExcluded, looksLikeNonHtml, normalizeCrawlUrl, websiteScope } from '../crawler/urls'
 import { fetcherFor, storePage, type CrawlerDeps } from '../crawler/worker'
 import { getOwnClient } from '../db/repositories/clients'
@@ -21,7 +21,8 @@ import { createProjectContext, type ProjectContext } from '../tenancy/context'
 /**
  * `page.refresh` (PLAN_V2 §10): one URL from a site webhook, outside any crawl job (a crawl may run at the same
  * time). Same rules as a crawled page: verified website, scope, exclusions, robots.txt (cached 10 minutes per site),
- * the politeness limit shared with crawls, a conditional request, then the crawler's extract → Markdown → store.
+ * the politeness limit shared with crawls, a conditional request, then the crawler's extract (rendering the page when
+ * the website asks for it) → Markdown → store.
  *
  * `page.deleted` is checked, not trusted: 404, 410 or noindex hides the page at once (tombstone); a 200 is an update.
  * A URL not yet known counts against the website's page limit.
@@ -100,7 +101,9 @@ async function refreshPage(ctx: ProjectContext, data: JobPayloads['page.refresh'
       if (doc) await withProjectTx(ctx, (db) => recordMiss(db, doc.id, missThreshold))
       return 'removed'
     }
-    const page = extractPage(res.body.toString('utf8'), res.url, { xRobotsTag: res.xRobotsTag, botToken: productToken(userAgent) })
+    // Rendered in the browser first when the website asks for it, exactly as a crawl would.
+    const { page, note } = await readFetchedPage(res, { website, rules, userAgent, deps })
+    if (note) log.info('page refresh not rendered', { projectId: ctx.projectId, note })
     if (page.noindex) {
       if (doc) await withProjectTx(ctx, (db) => recordMiss(db, doc.id, missThreshold))
       return 'removed'
