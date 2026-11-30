@@ -19,31 +19,48 @@ export function tokenPrices(env: Record<string, string | undefined> = process.en
 export type UsageSummary = {
   period: string
   requests: number
+  /** Reported by the provider. */
   inputTokens: number
   outputTokens: number
-  byKind: Record<string, { requests: number; inputTokens: number; outputTokens: number }>
+  /** Our estimate, for calls whose provider didn't report input tokens (shown with "≈"). */
+  estimatedInputTokens: number
+  byKind: Record<string, { requests: number; inputTokens: number; outputTokens: number; estimatedInputTokens: number }>
   estimatedCostUsd: number
 }
 
+/**
+ * This month's usage, live from the raw events. Cost uses each call's model price in force that day
+ * (rag_model_prices), else the AI_PRICE_* fallback; estimated input tokens are priced like reported ones.
+ */
 async function usage(db: PlatformDb, projectId: string | null): Promise<UsageSummary> {
   const period = currentPeriod()
-  const { rows } = await db.query<{ kind: string; requests: string; input_tokens: string; output_tokens: string }>(
-    `SELECT kind, sum(requests)::text AS requests, sum(input_tokens)::text AS input_tokens, sum(output_tokens)::text AS output_tokens
-     FROM rag_usage_events WHERE created_at >= $1::date AND ($2::uuid IS NULL OR project_id = $2) GROUP BY kind`,
-    [period, projectId],
+  const p = tokenPrices()
+  const { rows } = await db.query<{ kind: string; requests: string; input_tokens: string; output_tokens: string; estimated_input_tokens: string; cost: string }>(
+    `SELECT e.kind, sum(e.requests)::text AS requests, sum(coalesce(e.input_tokens, 0))::text AS input_tokens,
+            sum(coalesce(e.output_tokens, 0))::text AS output_tokens, sum(coalesce(e.estimated_input_tokens, 0))::text AS estimated_input_tokens,
+            sum((coalesce(e.input_tokens, 0) + coalesce(e.estimated_input_tokens, 0)) * coalesce(mp.input_usd_per_1m, $3)
+                + coalesce(e.output_tokens, 0) * coalesce(mp.output_usd_per_1m, $4))::text AS cost
+     FROM rag_usage_events e
+     LEFT JOIN LATERAL (
+       SELECT input_usd_per_1m, output_usd_per_1m FROM rag_model_prices m
+       WHERE m.provider = e.provider AND m.model = e.model AND m.effective_from <= (e.created_at AT TIME ZONE 'UTC')::date
+       ORDER BY m.effective_from DESC LIMIT 1) mp ON true
+     WHERE e.created_at >= $1::date AND ($2::uuid IS NULL OR e.project_id = $2) GROUP BY e.kind`,
+    [period, projectId, p.inputPer1M, p.outputPer1M],
   )
   const byKind: UsageSummary['byKind'] = {}
-  let inputTokens = 0
-  let outputTokens = 0
-  let requests = 0
+  const sum = { requests: 0, inputTokens: 0, outputTokens: 0, estimatedInputTokens: 0, cost: 0 }
   for (const r of rows) {
-    byKind[r.kind] = { requests: Number(r.requests), inputTokens: Number(r.input_tokens), outputTokens: Number(r.output_tokens) }
-    inputTokens += Number(r.input_tokens)
-    outputTokens += Number(r.output_tokens)
-    requests += Number(r.requests)
+    const k = { requests: Number(r.requests), inputTokens: Number(r.input_tokens), outputTokens: Number(r.output_tokens), estimatedInputTokens: Number(r.estimated_input_tokens) }
+    byKind[r.kind] = k
+    sum.requests += k.requests
+    sum.inputTokens += k.inputTokens
+    sum.outputTokens += k.outputTokens
+    sum.estimatedInputTokens += k.estimatedInputTokens
+    sum.cost += Number(r.cost)
   }
-  const p = tokenPrices()
-  return { period, requests, inputTokens, outputTokens, byKind, estimatedCostUsd: (inputTokens * p.inputPer1M + outputTokens * p.outputPer1M) / 1_000_000 }
+  const { cost, ...totals } = sum
+  return { period, ...totals, byKind, estimatedCostUsd: cost / 1_000_000 }
 }
 
 export async function platformOverview(db: PlatformDb) {

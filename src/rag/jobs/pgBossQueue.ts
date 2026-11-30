@@ -22,6 +22,7 @@ export const MAINTENANCE_QUEUES = [
   'maint.cms-reconcile',
   'maint.retention',
   'maint.verify-domains',
+  'maint.usage-rollup',
 ] as const
 
 export const QUEUE_CONFIG: Record<JobName, { policy: 'standard' | 'exclusive'; retryLimit: number; expireInSeconds: number }> = {

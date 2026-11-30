@@ -11,6 +11,7 @@ import {
   runHardDeletes,
   runPrune,
   runRetention,
+  runRollups,
   scheduleCmsReconciles,
   scheduleRecrawls,
   scheduleVerificationChecks,
@@ -26,7 +27,7 @@ import { checkReadiness } from '../rag/ops/readiness'
  * - crawl.plan / crawl.page, page.refresh (site webhooks), domain.verify and cms.sync-record / cms.sync-page from
  *   pg-boss, with per-project fairness (groupConcurrency) and a global cap.
  * - A dispatcher loop that turns database requests (transactional outbox) into queued work.
- * - Scheduled maintenance: hard deletes, scheduled recrawls, stuck-task recovery, rate-limit pruning.
+ * - Scheduled maintenance: hard deletes, scheduled recrawls, stuck-task recovery, rate-limit pruning, usage roll-ups.
  */
 
 const PAGE_CONCURRENCY = 8 // global, per worker process
@@ -89,6 +90,7 @@ async function main(): Promise<void> {
     ['maint.cms-reconcile', '20 * * * *', () => scheduleCmsReconciles()],
     ['maint.retention', '40 3 * * *', runRetention],
     ['maint.verify-domains', '25 * * * *', scheduleVerificationChecks],
+    ['maint.usage-rollup', '12 * * * *', runRollups],
   ]
   for (const [name, cron, fn] of maintenance) {
     await boss.schedule(name, cron, {}, { singletonKey: name })

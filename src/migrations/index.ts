@@ -9,6 +9,7 @@ import * as migration_20261128_150000_rag_v2_markdown from './20261128_150000_ra
 import * as migration_20261128_170000_rag_bedrock from './20261128_170000_rag_bedrock';
 import * as migration_20261128_190000_rag_v2_sync from './20261128_190000_rag_v2_sync';
 import * as migration_20261130_090000_rag_v2_integration from './20261130_090000_rag_v2_integration';
+import * as migration_20261130_150000_rag_v2_analytics from './20261130_150000_rag_v2_analytics';
 
 export const migrations = [
   {
@@ -65,5 +66,10 @@ export const migrations = [
     up: migration_20261130_090000_rag_v2_integration.up,
     down: migration_20261130_090000_rag_v2_integration.down,
     name: '20261130_090000_rag_v2_integration'
+  },
+  {
+    up: migration_20261130_150000_rag_v2_analytics.up,
+    down: migration_20261130_150000_rag_v2_analytics.down,
+    name: '20261130_150000_rag_v2_analytics'
   },
 ];

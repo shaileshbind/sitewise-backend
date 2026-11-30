@@ -353,6 +353,8 @@ export const PROJECT_TABLES_DELETE_ORDER = [
   'rag_search_logs',
   'rag_usage_counters',
   'rag_usage_events',
+  'rag_usage_daily',
+  'rag_search_daily',
   'rag_credentials',
   'rag_websites',
 ] as const

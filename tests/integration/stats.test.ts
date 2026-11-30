@@ -32,7 +32,7 @@ describe('platformOverview', () => {
     expect(o.activeCredentials).toBe(2)
     expect(o.documents).toEqual({ total: 0, indexed: 0, pending: 0, failed: 0 })
     expect(o.usage).toMatchObject({ requests: 6, inputTokens: 4500, outputTokens: 300, estimatedCostUsd: 0 })
-    expect(o.usage.byKind.generate).toEqual({ requests: 3, inputTokens: 1500, outputTokens: 300 })
+    expect(o.usage.byKind.generate).toEqual({ requests: 3, inputTokens: 1500, outputTokens: 300, estimatedInputTokens: 0 })
   })
 })
 
@@ -50,6 +50,25 @@ describe('websiteUsage', () => {
     vi.stubEnv('AI_PRICE_OUTPUT_PER_1M', '2')
     const a = await withPlatformTx(adminCtx(), (db) => websiteUsage(db, A))
     expect(a.usage.estimatedCostUsd).toBeCloseTo((4000 * 0.5 + 200 * 2) / 1e6, 10)
+  })
+
+  it('keeps estimated tokens apart, and prices a model from its own price row when one applies', async () => {
+    vi.stubEnv('AI_PRICE_INPUT_PER_1M', '0.5')
+    vi.stubEnv('AI_PRICE_OUTPUT_PER_1M', '2')
+    await rawAs(
+      { scope: 'platform' },
+      `INSERT INTO rag_usage_events (project_id, kind, provider, model, requests, input_tokens, estimated_input_tokens, via) VALUES ($1, 'embed_query', 'bedrock', 'emb', 1, NULL, 1000, 'secret')`,
+      [B],
+    )
+    await rawAs(
+      { scope: 'platform' },
+      `INSERT INTO rag_model_prices (provider, model, effective_from, input_usd_per_1m, output_usd_per_1m, created_by) VALUES ('bedrock', 'emb', DATE '2020-01-01', 0.12, 0, 'test')`,
+    )
+    const b = await withPlatformTx(adminCtx(), (db) => websiteUsage(db, B))
+    expect(b.usage).toMatchObject({ requests: 3, inputTokens: 500, estimatedInputTokens: 1000 })
+    expect(b.usage.byKind.embed_query).toEqual({ requests: 1, inputTokens: 0, outputTokens: 0, estimatedInputTokens: 1000 })
+    // 500 in and 100 out at the fallback prices, 1000 estimated at the model's own price.
+    expect(b.usage.estimatedCostUsd).toBeCloseTo((500 * 0.5 + 100 * 2 + 1000 * 0.12) / 1e6, 10)
   })
 })
 

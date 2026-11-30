@@ -289,13 +289,31 @@ export async function requestReindex(db: PlatformDb, projectId: string, document
 
 // --- usage ---------------------------------------------------------------------------------------------------------
 
+/** Who caused an AI call (PLAN_V2 §13): the kind of key, the admin playground, or indexing. */
+export type UsageVia = 'secret' | 'publishable' | 'token' | 'playground' | 'indexing'
+
+/**
+ * One AI call. inputTokens/outputTokens are only what the provider reported (null = not reported); our own
+ * estimate goes in estimatedInputTokens, so nothing is presented as reported when it wasn't.
+ */
 export async function recordUsage(
   db: ProjectDb,
-  u: { kind: 'embed_document' | 'embed_query' | 'generate'; provider: string; model: string; requests: number; inputTokens: number; outputTokens?: number },
+  u: {
+    kind: 'embed_document' | 'embed_query' | 'generate'
+    provider: string
+    model: string
+    requests: number
+    inputTokens: number | null
+    outputTokens?: number | null
+    estimatedInputTokens?: number | null
+    credentialId?: string | null
+    via: UsageVia
+  },
 ): Promise<void> {
   await db.query(
-    `INSERT INTO rag_usage_events (project_id, kind, provider, model, requests, input_tokens, output_tokens) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-    [db.ctx.projectId, u.kind, u.provider, u.model, u.requests, u.inputTokens, u.outputTokens ?? 0],
+    `INSERT INTO rag_usage_events (project_id, kind, provider, model, requests, input_tokens, output_tokens, estimated_input_tokens, credential_id, via)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+    [db.ctx.projectId, u.kind, u.provider, u.model, u.requests, u.inputTokens, u.outputTokens ?? null, u.estimatedInputTokens ?? null, u.credentialId ?? null, u.via],
   )
 }
 

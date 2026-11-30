@@ -1,10 +1,10 @@
 import { reserveQueryEmbedBudget } from '../ai/budget'
 import { chatProviderFor, reserveChatBudget, type ChatResult } from '../ai/chat'
-import { EmbeddingError } from '../ai/embeddings'
+import { embedQueryWithUsage, EmbeddingError } from '../ai/embeddings'
 import { embeddingProviderFor, ProviderUnavailableError } from '../ai/registry'
 import { estimateTokens } from '../chunking/chunker'
 import { appendAudit } from '../db/repositories/audit'
-import { getSpace, recordUsage } from '../db/repositories/chunks'
+import { getSpace, recordUsage, type UsageVia } from '../db/repositories/chunks'
 import { addClientUsage, getClientUsage, getOwnClient, markClientSoftAlert, type Client } from '../db/repositories/clients'
 import { canServe, getOwnWebsite, isBeingDeleted, type Website } from '../db/repositories/websites'
 import { addUsage, currentPeriod, getUsageCounter, insertSearchLog, markSoftAlert } from '../db/repositories/search'
@@ -36,7 +36,12 @@ export type SearchOptions = {
   includeDebug?: boolean
   /** Progress for streaming callers; called only after every check (key, status, quota) has passed. */
   onStage?: (stage: SearchStage) => void
+  /** The kind of credential behind an API search (usage records); defaults to secret for the API, playground otherwise. */
+  via?: Exclude<UsageVia, 'indexing'>
 }
+
+/** Who a search's AI usage is recorded against. */
+export type UsageAttribution = { via: Exclude<UsageVia, 'indexing'>; credentialId: string | null }
 
 /** Tokens of the answer model as the provider reported them; the query embedding (a few tokens) isn't included. */
 export type SearchUsage = { inputTokens: number; outputTokens: number; estimated: boolean }
@@ -154,15 +159,27 @@ export type Retrieval = {
  * within the provider budget, run hybrid retrieval in one project-filtered statement, then dedupe, cap per document
  * and apply the client's similarity threshold (none until calibrated).
  */
-export async function retrieveForQuery(ctx: ProjectContext, client: Website, query: string): Promise<Retrieval> {
+export async function retrieveForQuery(ctx: ProjectContext, client: Website, query: string, by: UsageAttribution = { via: 'playground', credentialId: null }): Promise<Retrieval> {
   const space = await withProjectTx(ctx, (db) => getSpace(db, client.activeEmbeddingSpace))
   if (!space) throw unavailable()
   const embedder = embeddingProviderFor(space)
-  const queryTokens = estimateTokens(query)
-  const embedBudget = await reserveQueryEmbedBudget(ctx.projectId, queryTokens)
+  const estimate = estimateTokens(query)
+  const embedBudget = await reserveQueryEmbedBudget(ctx.projectId, estimate)
   if (!embedBudget.ok) throw unavailable(embedBudget.retryAfterSeconds)
-  const queryVector = await embedder.embedQuery(query)
-  await withProjectTx(ctx, (db) => recordUsage(db, { kind: 'embed_query', provider: embedder.provider, model: embedder.model, requests: 1, inputTokens: queryTokens }))
+  const { vector: queryVector, inputTokens: reported } = await embedQueryWithUsage(embedder, query)
+  await withProjectTx(ctx, (db) =>
+    recordUsage(db, {
+      kind: 'embed_query',
+      provider: embedder.provider,
+      model: embedder.model,
+      requests: 1,
+      inputTokens: reported,
+      estimatedInputTokens: reported === null ? estimate : null,
+      ...by,
+    }),
+  )
+  // Quotas count the reported tokens, else the estimate.
+  const queryTokens = reported ?? estimate
 
   const retrieved = await withProjectTx(ctx, async (db) => {
     const configs = await projectTextConfigs(db)
@@ -213,10 +230,11 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
   }
 
   const noUsage: SearchUsage = { inputTokens: 0, outputTokens: 0, estimated: false }
+  const attribution: UsageAttribution = { via: o.via ?? (o.channel === 'playground' ? 'playground' : 'secret'), credentialId: o.credentialId ?? null }
   try {
     // 3–5. Embed the query, hybrid retrieval, dedupe, per-document cap, threshold.
     o.onStage?.('retrieving')
-    const r = await retrieveForQuery(ctx, client, query)
+    const r = await retrieveForQuery(ctx, client, query, attribution)
     selected = r.selected
     tokens += r.queryTokens
     const { threshold, topSimilarity, meetsThreshold } = r
@@ -262,7 +280,15 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
     })
     tokens += chat.promptTokens + chat.completionTokens
     await withProjectTx(ctx, (db) =>
-      recordUsage(db, { kind: 'generate', provider: chatProvider.provider, model: chatProvider.model, requests: 1, inputTokens: chat!.promptTokens, outputTokens: chat!.completionTokens }),
+      recordUsage(db, {
+        kind: 'generate',
+        provider: chatProvider.provider,
+        model: chatProvider.model,
+        requests: 1,
+        inputTokens: chat!.promptTokens,
+        outputTokens: chat!.completionTokens,
+        ...attribution,
+      }),
     )
     const final = finaliseAnswer(chat.text, context.sources, { maxChars: maxAnswerTokens * 6, meetsThreshold })
     const result: SearchResult = { ...final, usage: { inputTokens: chat.promptTokens, outputTokens: chat.completionTokens, estimated: false } }

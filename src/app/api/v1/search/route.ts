@@ -25,7 +25,7 @@ export const POST = route({ name: 'search', ipLimit: { limit: 60, windowSeconds:
   return withCors(caller, async () => {
     await consumeSearchLimits(caller, await ownerOf(caller))
     const { query, stream } = await readJson(req, body, 16 * 1024)
-    const options: SearchOptions = { channel: 'api', requestId, credentialId: caller.credentialId }
+    const options: SearchOptions = { channel: 'api', requestId, credentialId: caller.credentialId, via: caller.kind }
     if (!stream) return jsonResponse(publicResult(requestId, await runSearch(caller.ctx, query, options)), { requestId, headers: caller.cors })
 
     return streamEvents(

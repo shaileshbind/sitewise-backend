@@ -17,6 +17,18 @@ export interface EmbeddingProvider {
   readonly maxBatchTokens: number
   embedDocuments(inputs: EmbeddingInput[], signal?: AbortSignal): Promise<number[][]>
   embedQuery(text: string, signal?: AbortSignal): Promise<number[]>
+  /** Optional: the same calls with the input tokens the provider reported (null when it didn't). */
+  embedDocumentsReported?(inputs: EmbeddingInput[], signal?: AbortSignal): Promise<{ vectors: number[][]; inputTokens: number | null }>
+  embedQueryReported?(text: string, signal?: AbortSignal): Promise<{ vector: number[]; inputTokens: number | null }>
+}
+
+/** Embeds documents and returns the provider-reported input tokens, or null when the provider doesn't report them. */
+export async function embedDocumentsWithUsage(p: EmbeddingProvider, inputs: EmbeddingInput[], signal?: AbortSignal): Promise<{ vectors: number[][]; inputTokens: number | null }> {
+  return p.embedDocumentsReported ? p.embedDocumentsReported(inputs, signal) : { vectors: await p.embedDocuments(inputs, signal), inputTokens: null }
+}
+
+export async function embedQueryWithUsage(p: EmbeddingProvider, text: string, signal?: AbortSignal): Promise<{ vector: number[]; inputTokens: number | null }> {
+  return p.embedQueryReported ? p.embedQueryReported(text, signal) : { vector: await p.embedQuery(text, signal), inputTokens: null }
 }
 
 export class EmbeddingError extends Error {

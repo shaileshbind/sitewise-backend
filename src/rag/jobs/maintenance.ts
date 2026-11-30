@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 
+import { runUsageRollup } from '../analytics/service'
 import { purgeDeletedWebsites } from '../websites/service'
 import { providerAvailable } from '../ai/registry'
 import { enqueueRunPages } from '../cms/worker'
@@ -155,6 +156,11 @@ export async function runHardDeletes(): Promise<number> {
 /** Daily: search logs older than each client's retention period are deleted (section 11). */
 export async function runRetention(): Promise<number> {
   return withPlatformTx(systemAdmin('retention'), (db) => pruneSearchLogs(db))
+}
+
+/** Hourly: today's and yesterday's usage and search roll-ups (UTC); fills every day on the first run (ADR-050). */
+export async function runRollups(): Promise<number> {
+  return runUsageRollup(systemAdmin('usage-rollup'))
 }
 
 /**

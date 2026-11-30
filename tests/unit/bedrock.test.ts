@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 
-import { createBedrockChat, createBedrockEmbedder, parseCohereEmbeddings } from '@/rag/ai/bedrock'
+import { createBedrockChat, createBedrockEmbedder, parseCohereEmbeddings, reportedInputTokens } from '@/rag/ai/bedrock'
 import { ChatError, modelMatchesProvider } from '@/rag/ai/chat'
-import { EmbeddingError } from '@/rag/ai/embeddings'
+import { embedDocumentsWithUsage, embedQueryWithUsage, EmbeddingError } from '@/rag/ai/embeddings'
 import { getAiEnv } from '@/rag/config/env'
 import { ANSWER_JSON_SCHEMA } from '@/rag/retrieval/prompt'
 
@@ -27,6 +27,23 @@ describe('Cohere Embed v4 on Bedrock', () => {
     expect(q).toHaveLength(4)
     expect(e.modelVersion).toBe('global.cohere.embed-v4:0@4')
     expect(e.maxBatch).toBe(96)
+  })
+
+  it('passes on the token count Bedrock reports, and null (not a guess) when it reports none', async () => {
+    const reporting = createBedrockEmbedder({
+      region: 'ap-south-1',
+      model: 'm',
+      dimensions: 4,
+      embed: async ({ texts }) => ({ embeddings: ok(texts.length), inputTokens: 7 * texts.length }),
+    })
+    expect((await embedDocumentsWithUsage(reporting, [{ text: 'a' }, { text: 'b' }])).inputTokens).toBe(14)
+    expect((await embedQueryWithUsage(reporting, 'q')).inputTokens).toBe(7)
+    const silent = createBedrockEmbedder({ region: 'ap-south-1', model: 'm', dimensions: 4, embed: async ({ texts }) => ok(texts.length) })
+    expect((await embedQueryWithUsage(silent, 'q')).inputTokens).toBeNull()
+
+    expect(reportedInputTokens({ 'x-amzn-bedrock-input-token-count': '7' })).toBe(7)
+    for (const odd of [undefined, {}, { 'x-amzn-bedrock-input-token-count': '' }, { 'x-amzn-bedrock-input-token-count': '-1' }, { 'x-amzn-bedrock-input-token-count': '1e9' }])
+      expect(reportedInputTokens(odd)).toBeNull()
   })
 
   it('reads both response shapes', () => {

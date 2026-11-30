@@ -45,8 +45,17 @@ export type BedrockEmbedderOptions = {
   dimensions: number
   maxRetries?: number
   baseDelayMs?: number
-  /** Test hook: replaces the SDK call. */
-  embed?: (args: { texts: string[]; inputType: CohereInputType; signal?: AbortSignal }) => Promise<unknown[]>
+  /** Test hook: replaces the SDK call; may also return the input tokens Bedrock reported. */
+  embed?: (args: { texts: string[]; inputType: CohereInputType; signal?: AbortSignal }) => Promise<unknown[] | { embeddings: unknown[]; inputTokens: number | null }>
+}
+
+/** Bedrock reports the input tokens it billed in this response header (Cohere's body doesn't). */
+export const INPUT_TOKENS_HEADER = 'x-amzn-bedrock-input-token-count'
+
+/** Bedrock's count of the input tokens it billed for a call, from the response header; null when absent or odd. */
+export function reportedInputTokens(headers: Record<string, string | undefined> | undefined): number | null {
+  const v = headers?.[INPUT_TOKENS_HEADER]
+  return v && /^\d{1,9}$/.test(v) ? Number(v) : null
 }
 
 /** Cohere returns `{ embeddings: { float: [...] } }` when embedding types are requested, `{ embeddings: [...] }` otherwise. */
@@ -64,26 +73,37 @@ export function createBedrockEmbedder(o: BedrockEmbedderOptions): EmbeddingProvi
   const maxRetries = o.maxRetries ?? 6
   const baseDelay = o.baseDelayMs ?? 1000
 
-  const callApi = async (texts: string[], inputType: CohereInputType, signal?: AbortSignal): Promise<unknown[]> => {
-    if (o.embed) return o.embed({ texts, inputType, signal })
-    const res = await client!.send(
-      new InvokeModelCommand({
-        modelId: o.model,
-        contentType: 'application/json',
-        accept: 'application/json',
-        body: JSON.stringify({ input_type: inputType, texts, embedding_types: ['float'], output_dimension: o.dimensions }),
-      }),
-      { abortSignal: signal },
+  const callApi = async (texts: string[], inputType: CohereInputType, signal?: AbortSignal): Promise<{ embeddings: unknown[]; inputTokens: number | null }> => {
+    if (o.embed) {
+      const r = await o.embed({ texts, inputType, signal })
+      return Array.isArray(r) ? { embeddings: r, inputTokens: null } : r
+    }
+    const command = new InvokeModelCommand({
+      modelId: o.model,
+      contentType: 'application/json',
+      accept: 'application/json',
+      body: JSON.stringify({ input_type: inputType, texts, embedding_types: ['float'], output_dimension: o.dimensions }),
+    })
+    // Read this call's token header (per command, so concurrent calls can't mix their counts).
+    let inputTokens: number | null = null
+    command.middlewareStack.add(
+      (next) => async (args) => {
+        const out = await next(args)
+        inputTokens = reportedInputTokens((out.response as { headers?: Record<string, string | undefined> }).headers)
+        return out
+      },
+      { step: 'deserialize', name: 'ragInputTokenCount' },
     )
-    return parseCohereEmbeddings(JSON.parse(new TextDecoder().decode(res.body)))
+    const res = await client!.send(command, { abortSignal: signal })
+    return { embeddings: parseCohereEmbeddings(JSON.parse(new TextDecoder().decode(res.body))), inputTokens }
   }
 
-  async function embed(texts: string[], inputType: CohereInputType, signal?: AbortSignal): Promise<number[][]> {
+  async function embed(texts: string[], inputType: CohereInputType, signal?: AbortSignal): Promise<{ vectors: number[][]; inputTokens: number | null }> {
     for (let attempt = 0; ; attempt++) {
       try {
-        const values = await callApi(texts, inputType, signal)
+        const { embeddings: values, inputTokens } = await callApi(texts, inputType, signal)
         if (values.length !== texts.length) throw new EmbeddingError(`expected ${texts.length} embeddings, got ${values.length}`, false)
-        return values.map((v) => checkVector(v, o.dimensions))
+        return { vectors: values.map((v) => checkVector(v, o.dimensions)), inputTokens }
       } catch (err) {
         const status = statusOf(err)
         const retryable =
@@ -108,8 +128,13 @@ export function createBedrockEmbedder(o: BedrockEmbedderOptions): EmbeddingProvi
     // 300k tokens/min, so a re-embed of a few thousand chunks spreads over a few minutes.
     maxBatch: 96,
     maxBatchTokens: 40_000,
-    embedDocuments: (inputs: EmbeddingInput[], signal?: AbortSignal) => embed(inputs.map((i) => i.text), 'search_document', signal),
-    embedQuery: async (text: string, signal?: AbortSignal) => (await embed([text], 'search_query', signal))[0]!,
+    embedDocuments: async (inputs: EmbeddingInput[], signal?: AbortSignal) => (await embed(inputs.map((i) => i.text), 'search_document', signal)).vectors,
+    embedQuery: async (text: string, signal?: AbortSignal) => (await embed([text], 'search_query', signal)).vectors[0]!,
+    embedDocumentsReported: (inputs: EmbeddingInput[], signal?: AbortSignal) => embed(inputs.map((i) => i.text), 'search_document', signal),
+    embedQueryReported: async (text: string, signal?: AbortSignal) => {
+      const r = await embed([text], 'search_query', signal)
+      return { vector: r.vectors[0]!, inputTokens: r.inputTokens }
+    },
   }
 }
 

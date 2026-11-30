@@ -1,5 +1,5 @@
 import { reserveEmbedBudget, reserveIndexShare } from '../ai/budget'
-import { EmbeddingError, toVectorLiteral, type EmbeddingProvider } from '../ai/embeddings'
+import { embedDocumentsWithUsage, EmbeddingError, toVectorLiteral, type EmbeddingProvider } from '../ai/embeddings'
 import { embeddingProviderFor, ProviderUnavailableError, type SpaceInfo } from '../ai/registry'
 import { chunkDocument } from '../chunking/chunker'
 import { canIndex, getOwnWebsite, type Website } from '../db/repositories/websites'
@@ -100,10 +100,18 @@ async function embedMissing(ctx: ProjectContext, space: SpaceInfo, documentId: s
     }
     const budget = await reserveEmbedBudget(tokens)
     if (!budget.ok) return { done: false, retryAfterSeconds: budget.retryAfterSeconds }
-    const vectors = await provider.embedDocuments(batch.map((c) => ({ text: c.text })))
+    const { vectors, inputTokens } = await embedDocumentsWithUsage(provider, batch.map((c) => ({ text: c.text })))
     await withProjectTx(ctx, async (db) => {
       await insertVectors(db, space, batch.map((c, i) => ({ chunkId: c.id, vector: toVectorLiteral(vectors[i]!) })))
-      await recordUsage(db, { kind: 'embed_document', provider: provider.provider, model: provider.model, requests: 1, inputTokens: tokens })
+      await recordUsage(db, {
+        kind: 'embed_document',
+        provider: provider.provider,
+        model: provider.model,
+        requests: 1,
+        inputTokens,
+        estimatedInputTokens: inputTokens === null ? tokens : null,
+        via: 'indexing',
+      })
     })
   }
   const left = await withProjectTx(ctx, (db) => chunksMissingVectors(db, space, documentId, 1))

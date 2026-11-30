@@ -61,6 +61,7 @@ let B: string
 let aSecret: string
 let bSecret: string
 let aPublishable: string
+let aPublishableId: string
 let aSecretId: string
 
 async function addDoc(projectId: string, url: string, title: string, body: string) {
@@ -118,7 +119,9 @@ beforeEach(async () => {
   aSecret = a.credential.token
   aSecretId = a.credential.credential.id
   bSecret = b.credential.token
-  aPublishable = (await withPlatformTx(adminCtx(), (db) => issueCredential(db, { projectId: A, kind: 'publishable' }))).token
+  const pk = await withPlatformTx(adminCtx(), (db) => issueCredential(db, { projectId: A, kind: 'publishable' }))
+  aPublishable = pk.token
+  aPublishableId = pk.credential.id
   await setAllowedOrigins(adminCtx(), A, ['https://shop.acme.example'])
   // The crawls queued at client creation would try the network; these tests index documents directly.
   await rawAs({ scope: 'platform' }, `UPDATE rag_crawl_jobs SET state = 'cancelled', dispatch_requested_at = NULL`)
@@ -210,6 +213,36 @@ describe('keys, origins and CORS', () => {
     expect([wrong.status, wrong.body.error?.code]).toEqual([403, 'origin_not_allowed'])
     expect(wrong.headers.get('access-control-allow-origin')).toBeNull()
     expect((await search(aPublishable, 'shipping')).status).toBe(403) // no Origin at all
+  })
+
+  it('records each AI call against its key and channel; unreported token counts are kept as estimates', async () => {
+    await search(aSecret, 'How long does standard shipping take?')
+    await search(aPublishable, 'How long does standard shipping take?', { origin: 'https://shop.acme.example' })
+    const ctx = createProjectContext({ projectId: A, actor: { type: 'system', job: 'playground' }, scopes: ['search:read'], meta: { requestId: 'req_pg', ip: null } })
+    await runSearch(ctx, 'How long does standard shipping take?', { channel: 'playground', requestId: 'req_pg' })
+    const rows = await rawAs<Record<string, unknown>>(
+      { scope: 'platform' },
+      `SELECT kind, via, credential_id::text AS key, input_tokens, output_tokens, estimated_input_tokens FROM rag_usage_events
+       WHERE project_id = $1 AND kind <> 'embed_document' ORDER BY id`,
+      [A],
+    )
+    // The fake embedder reports no token count, so query embeddings carry our estimate; the model reports its own.
+    const embed = (via: string, key: string | null) => ({ kind: 'embed_query', via, key, input_tokens: null, output_tokens: null, estimated_input_tokens: expect.any(Number) })
+    const generate = (via: string, key: string | null) => ({ kind: 'generate', via, key, input_tokens: 100, output_tokens: 20, estimated_input_tokens: null })
+    expect(rows).toEqual([
+      embed('secret', aSecretId),
+      generate('secret', aSecretId),
+      embed('publishable', aPublishableId),
+      generate('publishable', aPublishableId),
+      embed('playground', null),
+      generate('playground', null),
+    ])
+    const indexing = await rawAs<{ via: string; input_tokens: number | null; estimated: boolean }>(
+      { scope: 'platform' },
+      `SELECT DISTINCT via, input_tokens, estimated_input_tokens > 0 AS estimated FROM rag_usage_events WHERE project_id = $1 AND kind = 'embed_document'`,
+      [A],
+    )
+    expect(indexing).toEqual([{ via: 'indexing', input_tokens: null, estimated: true }])
   })
 
   it('secret keys never get CORS headers', async () => {

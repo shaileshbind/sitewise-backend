@@ -8,6 +8,7 @@ import { V2_MARKDOWN_DOWN, V2_MARKDOWN_UP } from './v2MarkdownSchema'
 import { BEDROCK_DOWN, BEDROCK_UP } from './bedrockSchema'
 import { V2_SYNC_DOWN, V2_SYNC_UP } from './v2SyncSchema'
 import { V2_INTEGRATION_DOWN, V2_INTEGRATION_UP } from './v2IntegrationSchema'
+import { V2_ANALYTICS_DOWN, V2_ANALYTICS_UP } from './v2AnalyticsSchema'
 
 /** rag_* schema steps in migration order (the Payload migrations apply the same SQL). Used by tests to build a fresh schema. */
 export const RAG_SCHEMA_STEPS: { name: string; up: string; down: string }[] = [
@@ -21,4 +22,5 @@ export const RAG_SCHEMA_STEPS: { name: string; up: string; down: string }[] = [
   { name: 'bedrock', up: BEDROCK_UP, down: BEDROCK_DOWN },
   { name: 'v2-sync', up: V2_SYNC_UP, down: V2_SYNC_DOWN },
   { name: 'v2-integration', up: V2_INTEGRATION_UP, down: V2_INTEGRATION_DOWN },
+  { name: 'v2-analytics', up: V2_ANALYTICS_UP, down: V2_ANALYTICS_DOWN },
 ]

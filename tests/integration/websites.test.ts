@@ -115,6 +115,8 @@ describe('two-step delete', () => {
           rag_search_logs: 0,
           rag_usage_counters: 0,
           rag_usage_events: 0,
+          rag_usage_daily: 0,
+          rag_search_daily: 0,
           rag_credentials: 1,
           rag_websites: 1,
         },
