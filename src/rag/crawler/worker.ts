@@ -54,9 +54,13 @@ export type CrawlerDeps = {
   resolver?: Resolver
   checkAddress?: (ip: string) => IpVerdict
   allowedPorts?: readonly number[]
+  /** Time allowed for reading sitemaps while planning a crawl (tests shorten it). */
+  planBudgetMs?: number
 }
 
 const DEFAULT_MIN_DELAY_MS = 1_000
+/** Well under crawl.plan's 600 s expiry. */
+const PLAN_BUDGET_MS = 240_000
 const DEFAULT_MAX_ATTEMPTS = 3
 const DEFAULT_MISS_THRESHOLD = 3
 const MIN_TEXT_CHARS = 50
@@ -160,7 +164,14 @@ export async function handleCrawlPlan(data: JobPayloads['crawl.plan'], deps: Cra
     const configured = client.indexingConfig.sitemapUrls ?? []
     const queueSm = [...new Set([...configured, ...rules.sitemaps, `${seed.origin}/sitemap.xml`].map((s) => normalizeCrawlUrl(s)).filter((s): s is string => !!s))]
     const seenSm = new Set<string>()
+    // An overall time budget, so slow sitemaps can't hold a planning slot past the job's expiry (Phase 8 review); the
+    // start URL and whatever was read by then still seed the crawl, and links are followed as usual.
+    const planDeadline = Date.now() + (deps.planBudgetMs ?? PLAN_BUDGET_MS)
     while (queueSm.length && seenSm.size < MAX_SITEMAP_FILES && seeds.length < Math.min(job.maxPages, MAX_SITEMAP_URLS)) {
+      if (Date.now() > planDeadline) {
+        log.info('sitemap reading stopped at the planning time budget', { projectId: job.projectId, crawlJobId: job.id, sitemapsRead: seenSm.size })
+        break
+      }
       const sm = queueSm.shift()!
       if (seenSm.has(sm) || !inHostScope(new URL(sm).hostname, scope)) continue
       seenSm.add(sm)

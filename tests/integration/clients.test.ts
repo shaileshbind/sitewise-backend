@@ -9,7 +9,7 @@ import {
   updateClientDetails,
 } from '@/rag/clients/service'
 import { getPool } from '@/rag/db/pool'
-import { CLIENT_TABLES_DELETE_ORDER, getOwnClient } from '@/rag/db/repositories/clients'
+import { CLIENT_TABLES_DELETE_ORDER, getClientUsage, getOwnClient } from '@/rag/db/repositories/clients'
 import { listOwnCredentials } from '@/rag/db/repositories/credentials'
 import { getPlanByCode } from '@/rag/db/repositories/plans'
 import { getOwnWebsite, PROJECT_TABLES_DELETE_ORDER } from '@/rag/db/repositories/websites'
@@ -167,6 +167,18 @@ describe('client status', () => {
     expect(await rawAs({ scope: 'platform' }, `SELECT 1 FROM rag_audit_logs WHERE action = 'client.hard_delete' AND target_id = $1`, [gone])).toHaveLength(1)
   })
 
+  it('the purge re-checks each website: a live website under a deleted client is never wiped', async () => {
+    const owner = await seedClient('Oddco')
+    const live = await seedWebsite('Odd live', 'https://odd-live.example/', owner)
+    await softDeleteClient(adminCtx(), owner, { confirmName: 'Oddco', graceDays: 0 })
+    await rawAs({ scope: 'platform' }, `UPDATE rag_clients SET hard_delete_after = now() - interval '1 minute' WHERE client_id = $1`, [owner])
+    // A broken invariant (a manual fix, a future endpoint): one website is live again.
+    await rawAs({ scope: 'platform' }, `UPDATE rag_websites SET deleted_at = NULL, hard_delete_after = NULL, status = 'active' WHERE project_id = $1`, [live.projectId])
+    expect(await purgeDeletedClients(systemCtx())).toEqual([])
+    expect(await rawAs({ scope: 'platform' }, 'SELECT 1 FROM rag_credentials WHERE project_id = $1', [live.projectId])).toHaveLength(1)
+    expect(await rawAs({ scope: 'platform' }, 'SELECT 1 FROM rag_clients WHERE client_id = $1', [owner])).toHaveLength(1)
+  })
+
   it('client-level delete list covers every table with a client_id', async () => {
     const { rows } = await getPool().query<{ table_name: string }>(
       `SELECT table_name FROM information_schema.columns WHERE table_schema = 'public' AND column_name = 'client_id' AND table_name LIKE 'rag\\_%'`,
@@ -251,6 +263,22 @@ describe('isolation with two clients of two websites each', () => {
     expect((await withProjectTx(projectCtx(x1.projectId), getOwnWebsite))).toMatchObject({ clientId: x, clientStatus: 'active' })
   })
 
+  it('quota counters fail closed: without client scope (or for another client) they refuse instead of reading zero', async () => {
+    const period = new Date().toISOString().slice(0, 7) + '-01'
+    await expect(withProjectTx(projectCtx(x1.projectId), (db) => getClientUsage(db, x, period))).rejects.toThrow(/client scope/)
+    await expect(
+      withProjectTx(projectCtx(x1.projectId), async (db) => {
+        await ensureClientScope(db)
+        return getClientUsage(db, y, period)
+      }),
+    ).rejects.toThrow(/client scope/)
+    const usage = await withProjectTx(projectCtx(x1.projectId), async (db) => {
+      await ensureClientScope(db)
+      return getClientUsage(db, x, period)
+    })
+    expect(usage.searches).toBe(0)
+  })
+
   it("a website can't change any client row, nor write another client's counters", async () => {
     expect(await rawAs({ scope: 'project', projectId: x1.projectId, clientId: x }, `UPDATE rag_clients SET name = 'pwned' RETURNING 1`)).toEqual([])
     await expect(
@@ -268,5 +296,46 @@ describe('isolation with two clients of two websites each', () => {
     const b = await auth(x2.secret)
     expect(a.ok && a.ctx.projectId).toBe(x1.projectId)
     expect(b.ok && b.ctx.projectId).toBe(x2.projectId)
+  })
+})
+
+describe('audit trail', () => {
+  beforeEach(resetSchema)
+
+  const entries = (where: string, values: unknown[]) =>
+    rawAs<{ action: string; target_id: string; project_id: string | null; details: Record<string, unknown> }>(
+      { scope: 'platform' },
+      `SELECT action, target_id, project_id, details FROM rag_audit_logs WHERE ${where} ORDER BY id`,
+      values,
+    )
+
+  it('keeps old and new values of scope, privacy and limit fields, and one row per website for client-wide changes', async () => {
+    const owner = await seedClient('Trailco')
+    const w1 = await seedWebsite('Trail one', 'https://trail-one.example/', owner)
+    const w2 = await seedWebsite('Trail two', 'https://trail-two.example/', owner)
+
+    await updateWebsiteDetails(adminCtx(), w1.projectId, { storeAnswers: true, includeSubdomains: true, name: 'Trail 1' }, publicResolver)
+    const [upd] = await entries(`action = 'website.update' AND project_id = $1`, [w1.projectId])
+    expect(upd!.details).toMatchObject({ changes: { storeAnswers: { from: false, to: true }, includeSubdomains: { from: false, to: true } } })
+    expect(upd!.details.changes).not.toHaveProperty('name')
+
+    await updateClientDetails(adminCtx(), owner, { monthlySearches: 1234 })
+    const [cu] = await entries(`action = 'client.update' AND target_id = $1`, [owner])
+    expect(cu!.details).toMatchObject({ changes: { monthlySearches: { to: 1234 } } })
+
+    await changeClientStatus(adminCtx(), owner, 'suspended', 'Invoice overdue')
+    expect((await entries(`action = 'website.client_suspended'`, [])).map((e) => e.project_id).sort()).toEqual([w1.projectId, w2.projectId].sort())
+    await changeClientStatus(adminCtx(), owner, 'active')
+    await softDeleteClient(adminCtx(), owner, { confirmName: 'Trailco', graceDays: 7 })
+    expect((await entries(`action = 'website.delete_requested'`, [])).map((e) => e.project_id).sort()).toEqual([w1.projectId, w2.projectId].sort())
+    await restoreDeletedClient(adminCtx(), owner)
+    expect(await entries(`action = 'website.restore'`, [])).toHaveLength(2)
+  })
+
+  it('an override names the records it replaced', async () => {
+    const w = await seedWebsite('Proofco', 'https://proof.example/')
+    await overrideVerification(adminCtx(), w.projectId, 'Owner confirmed by phone, ticket 42')
+    const [o] = await entries(`action = 'verification.override' AND project_id = $1`, [w.projectId])
+    expect(o!.details.replaced).toEqual([expect.objectContaining({ method: expect.any(String), status: 'pending' })])
   })
 })

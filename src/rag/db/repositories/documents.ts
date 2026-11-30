@@ -307,11 +307,11 @@ export async function getDocument(db: PlatformDb, documentId: string): Promise<(
 
 export type VersionSummary = { version: number; format: string; title: string | null; contentHash: string; chars: number; sourceUrl: string; fetchedAt: string | null; createdAt: string }
 
-export async function listVersions(db: PlatformDb, documentId: string): Promise<VersionSummary[]> {
+export async function listVersions(db: PlatformDb, projectId: string, documentId: string): Promise<VersionSummary[]> {
   const { rows } = await db.query<{ version: number; format: string; title: string | null; h: string; chars: number; source_url: string; fetched_at: Date | null; created_at: Date }>(
     `SELECT version, format, title, encode(content_hash, 'hex') AS h, length(markdown) AS chars, source_url, fetched_at, created_at
-     FROM rag_document_versions WHERE document_id = $1 ORDER BY version DESC`,
-    [documentId],
+     FROM rag_document_versions WHERE project_id = $1 AND document_id = $2 ORDER BY version DESC`,
+    [projectId, documentId],
   )
   return rows.map((r) => ({
     version: r.version,
@@ -383,7 +383,7 @@ export async function getPageVersion(db: PlatformDb, documentId: string, version
 }
 
 /** Pages a website export includes: every page with content, except removed (tombstoned) and superseded copies. */
-export async function exportablePageUrls(db: PlatformDb, projectId: string): Promise<{ pageId: string; url: string }[]> {
+export async function exportablePageUrls(db: PlatformDb | ProjectDb, projectId: string): Promise<{ pageId: string; url: string }[]> {
   const { rows } = await db.query<{ id: string; source_url: string }>(
     `SELECT id::text, source_url FROM rag_documents WHERE project_id = $1 AND status NOT IN ('tombstoned', 'superseded') ORDER BY id`,
     [projectId],
@@ -392,7 +392,7 @@ export async function exportablePageUrls(db: PlatformDb, projectId: string): Pro
 }
 
 /** Current versions of the given pages of one website. */
-export async function currentPages(db: PlatformDb, projectId: string, ids: string[]): Promise<ExportPage[]> {
+export async function currentPages(db: PlatformDb | ProjectDb, projectId: string, ids: string[]): Promise<ExportPage[]> {
   const { rows } = await db.query<ExportRow>(`${EXPORT_SELECT} WHERE d.project_id = $1 AND d.id = ANY($2::bigint[]) AND v.version = d.current_version ORDER BY d.id`, [
     projectId,
     ids,

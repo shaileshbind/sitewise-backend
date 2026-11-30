@@ -5,6 +5,7 @@ import type { z } from 'zod'
 
 import { getCoreEnv } from '../config/env'
 import { log } from '../logging/logger'
+import { corsHeaders, originAllowedByAnyClient } from './cors'
 import { ApiError, type ErrorBody } from './errors'
 import { consumeRateLimit } from './rateLimit'
 
@@ -14,7 +15,18 @@ import { consumeRateLimit } from './rateLimit'
  */
 
 export type RouteArgs<P> = { req: NextRequest; params: P; requestId: string; ip: string | null }
-export type RouteOptions = { name: string; ipLimit?: { limit: number; windowSeconds: number } }
+export type RouteOptions = {
+  name: string
+  ipLimit?: { limit: number; windowSeconds: number }
+  /**
+   * A route browsers call (the widget). Refusals that happen before a credential is resolved (no or bad key, origin
+   * not allowed, per-IP limit) then carry CORS headers for an origin some active website allows, the rule preflight
+   * already uses, so the SDK can read a 401 and renew its token, or read Retry-After.
+   */
+  browser?: boolean
+}
+
+const BROWSER_READABLE = new Set(['unauthorized', 'origin_not_allowed', 'rate_limited'])
 
 const newRequestId = () => `req_${randomBytes(10).toString('hex')}`
 
@@ -63,6 +75,10 @@ export function route<P = Record<string, never>>(opts: RouteOptions, handler: (a
     } catch (err) {
       if (err instanceof ApiError) {
         log.info('request', { requestId, route: opts.name, method: req.method, status: err.status, code: err.code, ms: Date.now() - started })
+        const origin = req.headers.get('origin')
+        if (opts.browser && origin && BROWSER_READABLE.has(err.code) && !err.headers?.['access-control-allow-origin'] && (await originAllowedByAnyClient(origin))) {
+          return errorResponse(new ApiError(err.code, err.message, err.details, { ...err.headers, ...corsHeaders(origin) }), requestId)
+        }
         return errorResponse(err, requestId)
       }
       log.error('unhandled error', { requestId, route: opts.name, method: req.method, err })

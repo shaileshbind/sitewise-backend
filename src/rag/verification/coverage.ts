@@ -112,6 +112,8 @@ export function instructionsFor(token: string, host: string, websiteUrl: string)
     token,
     dns,
     file: { url: `${origin}${VERIFICATION_FILE_PATH}`, content: token },
-    meta: { url: clean(host) === clean(site.hostname) ? site.toString() : `${origin}/`, tag: `<meta name="${VERIFICATION_NAME}" content="${token}">` },
+    // Always the host's root page: a proof on a path (a bucket or user folder on a shared host) would otherwise verify
+    // the whole host, which the crawl scope covers.
+    meta: { url: `${origin}/`, tag: `<meta name="${VERIFICATION_NAME}" content="${token}">` },
   }
 }

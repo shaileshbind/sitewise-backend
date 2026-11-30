@@ -1,5 +1,5 @@
 import { reserveQueryEmbedBudget } from '../ai/budget'
-import { chatProviderFor, reserveChatBudget, type ChatResult } from '../ai/chat'
+import { ChatError, chatProviderFor, reserveChatBudget, type ChatResult } from '../ai/chat'
 import { embedQueryWithUsage, EmbeddingError } from '../ai/embeddings'
 import { embeddingProviderFor, ProviderUnavailableError } from '../ai/registry'
 import { estimateTokens } from '../chunking/chunker'
@@ -36,6 +36,8 @@ export type SearchOptions = {
   includeDebug?: boolean
   /** Progress for streaming callers; called only after every check (key, status, quota) has passed. */
   onStage?: (stage: SearchStage) => void
+  /** Aborts the answer call when a streaming caller has gone away or run out of time. */
+  signal?: AbortSignal
   /** The kind of credential behind an API search (usage records); defaults to secret for the API, playground otherwise. */
   via?: Exclude<UsageVia, 'indexing'>
 }
@@ -164,7 +166,7 @@ export async function retrieveForQuery(ctx: ProjectContext, client: Website, que
   if (!space) throw unavailable()
   const embedder = embeddingProviderFor(space)
   const estimate = estimateTokens(query)
-  const embedBudget = await reserveQueryEmbedBudget(ctx.projectId, estimate)
+  const embedBudget = await reserveQueryEmbedBudget(client.clientId, estimate)
   if (!embedBudget.ok) throw unavailable(embedBudget.retryAfterSeconds)
   const { vector: queryVector, inputTokens: reported } = await embedQueryWithUsage(embedder, query)
   await withProjectTx(ctx, (db) =>
@@ -267,17 +269,30 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
     const aiConfig = chatModelAllowed(owner.limits, client.aiConfig.chatModel) ? client.aiConfig : { ...client.aiConfig, chatModel: undefined }
     const chatProvider = chatProviderFor(aiConfig)
     model = chatProvider.model
-    const chatBudget = await reserveChatBudget(ctx.projectId)
+    const chatBudget = await reserveChatBudget(client.clientId)
     if (!chatBudget.ok) throw unavailable(chatBudget.retryAfterSeconds)
     const maxAnswerTokens = client.aiConfig.maxAnswerTokens ?? 512
     o.onStage?.('generating')
-    chat = await chatProvider.generate({
-      system: systemPrompt({ siteName: client.name, maxAnswerWords: Math.round(maxAnswerTokens * 0.75), extraInstructions: client.aiConfig.extraInstructions }),
-      user: userPrompt(context.text, query),
-      temperature: client.aiConfig.temperature ?? 0.2,
-      maxOutputTokens: Math.max(1024, maxAnswerTokens * 4),
-      jsonSchema: ANSWER_JSON_SCHEMA,
-    })
+    try {
+      chat = await chatProvider.generate({
+        system: systemPrompt({ siteName: client.name, maxAnswerWords: Math.round(maxAnswerTokens * 0.75), extraInstructions: client.aiConfig.extraInstructions }),
+        user: userPrompt(context.text, query),
+        temperature: client.aiConfig.temperature ?? 0.2,
+        maxOutputTokens: Math.max(1024, maxAnswerTokens * 4),
+        jsonSchema: ANSWER_JSON_SCHEMA,
+        signal: o.signal,
+      })
+    } catch (err) {
+      // A refused or truncated answer is still billed: record and meter it, so it can't be used to spend for free.
+      if (err instanceof ChatError && err.usage) {
+        const spent = err.usage
+        tokens += spent.promptTokens + spent.completionTokens
+        await withProjectTx(ctx, (db) =>
+          recordUsage(db, { kind: 'generate', provider: chatProvider.provider, model: chatProvider.model, requests: 1, inputTokens: spent.promptTokens, outputTokens: spent.completionTokens, ...attribution }),
+        )
+      }
+      throw err
+    }
     tokens += chat.promptTokens + chat.completionTokens
     await withProjectTx(ctx, (db) =>
       recordUsage(db, {

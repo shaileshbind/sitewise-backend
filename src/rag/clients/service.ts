@@ -1,7 +1,7 @@
 import { z } from 'zod'
 
 import { stopWebsiteCrawls } from '../crawler/service'
-import { audit } from '../db/repositories/audit'
+import { audit, changedValues } from '../db/repositories/audit'
 import {
   getClient,
   hardDeleteClientRows,
@@ -93,6 +93,8 @@ export async function getClientOr404(admin: AdminContext, clientId: string): Pro
   return client
 }
 
+const LIMIT_FIELDS = ['monthlySearches', 'monthlyTokens', 'maxWebsites', 'maxPagesPerWebsite', 'minRecrawlHours', 'allowedChatModels'] as const
+
 export async function updateClientDetails(admin: AdminContext, clientId: string, patch: z.infer<typeof updateClientSchema>): Promise<Client> {
   return withPlatformTx(admin, async (db) => {
     const before = await getClient(db, clientId, { forUpdate: true })
@@ -111,7 +113,10 @@ export async function updateClientDetails(admin: AdminContext, clientId: string,
       action: 'client.update',
       targetType: 'client',
       targetId: clientId,
-      details: { fields: Object.keys(patch).filter((k) => patch[k as keyof typeof patch] !== undefined) },
+      details: {
+        fields: Object.keys(patch).filter((k) => patch[k as keyof typeof patch] !== undefined),
+        changes: { ...changedValues(before, updated, ['plan']), ...changedValues(before.overrides, updated.overrides, LIMIT_FIELDS) },
+      },
     })
     return updated
   })
@@ -129,10 +134,14 @@ export async function changeClientStatus(admin: AdminContext, clientId: string, 
     if (before.status === 'pending_deletion') throw new ApiError('conflict', 'Client is scheduled for deletion; restore it first')
     if (before.status === status && (before.statusReason ?? undefined) === reason) return before
     const updated = (await setClientStatus(db, clientId, status, reason ?? null))!
+    const websites = await websiteIdsOfClient(db, clientId, { live: true })
     if (status !== 'active') {
-      for (const projectId of await websiteIdsOfClient(db, clientId, { live: true })) await stopWebsiteCrawls(db, projectId, 'pause')
+      for (const projectId of websites) await stopWebsiteCrawls(db, projectId, 'pause')
     }
-    await audit(db, { action: `client.${status === 'active' ? 'activate' : status === 'inactive' ? 'deactivate' : 'suspend'}`, targetType: 'client', targetId: clientId, details: { from: before.status, reason: reason ?? null } })
+    const action = `client.${status === 'active' ? 'activate' : status === 'inactive' ? 'deactivate' : 'suspend'}`
+    await audit(db, { action, targetType: 'client', targetId: clientId, details: { from: before.status, reason: reason ?? null, websites } })
+    // One row per website too, so a website's own audit history shows what happened to it.
+    for (const projectId of websites) await audit(db, { action: `website.client_${status}`, targetType: 'website', targetId: projectId, projectId, details: { clientId } })
     return updated
   })
 }
@@ -154,8 +163,11 @@ export async function softDeleteClient(admin: AdminContext, clientId: string, in
       action: 'client.delete_requested',
       targetType: 'client',
       targetId: clientId,
-      details: { name: before.name, websites: websites.length, hardDeleteAfter: deleted.hardDeleteAfter },
+      details: { name: before.name, websites: websites.length, websiteIds: websites, hardDeleteAfter: deleted.hardDeleteAfter },
     })
+    for (const projectId of websites) {
+      await audit(db, { action: 'website.delete_requested', targetType: 'website', targetId: projectId, projectId, details: { withClient: clientId, hardDeleteAfter: deleted.hardDeleteAfter } })
+    }
     return deleted
   })
 }
@@ -177,6 +189,7 @@ export async function restoreDeletedClient(admin: AdminContext, clientId: string
       try {
         await restoreWebsite(db, projectId)
         await db.query('RELEASE SAVEPOINT restore_website')
+        await audit(db, { action: 'website.restore', targetType: 'website', targetId: projectId, projectId, details: { withClient: clientId } })
         websites++
       } catch (err) {
         await db.query('ROLLBACK TO SAVEPOINT restore_website')
@@ -202,6 +215,14 @@ export async function purgeDeletedClients(system: AdminContext, batch = 5): Prom
       const websites = await withPlatformTx(system, (db) => websiteIdsOfClient(db, clientId))
       for (const projectId of websites) {
         await withPlatformTx(system, async (db) => {
+          // Re-checked per website, under locks a restore also takes: the client is still deleted and past its grace
+          // period, and this website is deleted too. Anything else stops the purge rather than wiping live data.
+          const owner = await db.query<{ due: boolean }>(
+            `SELECT deleted_at IS NOT NULL AND hard_delete_after <= now() AS due FROM rag_clients WHERE client_id = $1 FOR SHARE`,
+            [clientId],
+          )
+          const website = await getWebsite(db, projectId, { forUpdate: true })
+          if (!owner.rows[0]?.due || !website || website.deletedAt === null) throw new Error('client or website is no longer due for deletion')
           const counts = await hardDeleteWebsiteData(db, projectId)
           await audit(db, { action: 'website.hard_delete', targetType: 'website', targetId: projectId, projectId, details: { clientId, deleted: counts } })
         })

@@ -13,7 +13,7 @@ const CONFIG_PER_MINUTE = 300
 
 export const OPTIONS = route({ name: 'config.preflight', ipLimit: { limit: 120, windowSeconds: 60 } }, async ({ req }) => preflight(req))
 
-export const GET = route({ name: 'config', ipLimit: { limit: 120, windowSeconds: 60 } }, async ({ req, requestId, ip }) => {
+export const GET = route({ name: 'config', ipLimit: { limit: 120, windowSeconds: 60 }, browser: true }, async ({ req, requestId, ip }) => {
   const caller = await authenticate(req, { requestId, ip }, ['secret', 'publishable', 'token'])
   return withCors(caller, async () => {
     const rl = await consumeRateLimit(`cred:${caller.credentialId}:config`, CONFIG_PER_MINUTE, 60)

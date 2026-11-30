@@ -33,6 +33,19 @@ export async function appendAudit(db: AnyDb, actor: AuditActor, meta: AuditMeta,
 }
 
 /** Audit entry written by the context that owns the transaction. */
+/**
+ * Old and new values of the listed fields that changed, for the audit log (Phase 8 review: field names alone don't
+ * say who widened a website's scope, turned on storing answers or raised a quota). Only list fields that never hold
+ * free text written by admins or clients.
+ */
+export function changedValues<T extends object>(before: T, after: T, fields: readonly (keyof T)[]): Record<string, { from: unknown; to: unknown }> {
+  const out: Record<string, { from: unknown; to: unknown }> = {}
+  for (const f of fields) {
+    if (JSON.stringify(before[f]) !== JSON.stringify(after[f])) out[String(f)] = { from: before[f] ?? null, to: after[f] ?? null }
+  }
+  return out
+}
+
 export function audit(db: PlatformDb | ProjectDb, entry: AuditEntry): Promise<void> {
   const { actorType, actorId } = actorOf(db.ctx)
   const projectId = db.scope === 'project' ? db.ctx.projectId : entry.projectId
@@ -53,7 +66,7 @@ export type AuditRow = {
   createdAt: string
 }
 
-export type AuditFilter = { projectId?: string; action?: string; actorId?: string; from?: Date; to?: Date; beforeId?: string; limit: number }
+export type AuditFilter = { projectId?: string; targetId?: string; action?: string; actorId?: string; from?: Date; to?: Date; beforeId?: string; limit: number }
 
 export async function listAudit(db: PlatformDb, f: AuditFilter): Promise<AuditRow[]> {
   const where: string[] = []
@@ -63,6 +76,7 @@ export async function listAudit(db: PlatformDb, f: AuditFilter): Promise<AuditRo
     where.push(sql.replace('?', `$${values.length}`))
   }
   if (f.projectId) add('project_id = ?', f.projectId)
+  if (f.targetId) add('target_id = ?', f.targetId)
   if (f.action) add('action = ?', f.action)
   if (f.actorId) add('actor_id = ?', f.actorId)
   if (f.from) add('created_at >= ?', f.from)

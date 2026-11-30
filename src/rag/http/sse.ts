@@ -32,14 +32,16 @@ export type Emit = (event: string, data: unknown) => void
 /**
  * Runs `work`, streaming what it emits. `finish` turns the work's result into the closing events. If the work
  * fails before its first event, the error is thrown (the caller answers with JSON); after that it becomes an
- * `error` event.
+ * `error` event. `signal` aborts when the client goes away or the time limit hits, so the work (an AI call) stops
+ * instead of running, and costing, for nobody.
  */
 export async function streamEvents<T>(
-  work: (emit: Emit) => Promise<T>,
+  work: (emit: Emit, signal: AbortSignal) => Promise<T>,
   finish: (result: T, emit: Emit) => void,
   o: { requestId: string; headers: Record<string, string>; heartbeatMs?: number; maxMs?: number },
 ): Promise<Response> {
   const encoder = new TextEncoder()
+  const abort = new AbortController()
   let controller!: ReadableStreamDefaultController<Uint8Array>
   let closed = false
   const timers: ReturnType<typeof setTimeout>[] = []
@@ -70,6 +72,7 @@ export async function streamEvents<T>(
     },
     cancel() {
       stop()
+      abort.abort()
     },
   })
 
@@ -84,7 +87,7 @@ export async function streamEvents<T>(
     send(sseEvent(event, data))
   }
 
-  const running = work(emit)
+  const running = work(emit, abort.signal)
   // A failure before the first event propagates (normal JSON error); anything else lets the stream open.
   await Promise.race([open, running.then(() => undefined)])
 
@@ -97,6 +100,7 @@ export async function streamEvents<T>(
     setTimeout(() => {
       send(sseEvent('error', errorEvent(new ApiError('provider_unavailable', 'The answer took too long. Try again.'))))
       close()
+      abort.abort()
     }, o.maxMs ?? MAX_STREAM_MS),
   )
   running.then(

@@ -65,7 +65,8 @@ export async function dispatchPending(queue: JobQueue, batch = 20): Promise<numb
     if (refreshes.length) {
       await queue.sendMany(
         'page.refresh',
-        refreshes.map((r) => ({ data: r, opts: { singletonKey: `refresh:${r.projectId}:${createHash('sha256').update(r.url).digest('hex').slice(0, 32)}:${Date.now()}`, groupId: r.projectId } })),
+        // One job per claimed row: a row stays claimed until its job settles it, so a URL is never in two jobs.
+        refreshes.map((r) => ({ data: r, opts: { singletonKey: `refresh:${r.projectId}:${createHash('sha256').update(r.url).digest('hex').slice(0, 32)}:${r.requestedAt}`, groupId: r.projectId } })),
       )
     }
     const { rows: reembeds } = await db.query<{ project_id: string; reembed_target_space: number }>(

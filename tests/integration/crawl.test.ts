@@ -41,6 +41,14 @@ const frontier = (jobId: string) =>
 const path = (url: string) => new URL(url).pathname
 
 describe('initial crawl', () => {
+  it('reading sitemaps stops at the planning time budget; the start page and its links still seed the crawl', async () => {
+    const id = await crawl(A)
+    await drain(queue, fixtureDeps(fx, queue, { planBudgetMs: -1 }))
+    expect((await job(id))!.state).toBe('completed')
+    expect(fx.requests.filter((r) => r.host === 'site-a.test' && r.path.includes('sitemap'))).toEqual([])
+    expect((await docs(A)).map((d) => path(d.normalized_url))).toEqual(expect.arrayContaining(['/', '/about']))
+  })
+
   it('discovers via robots, sitemaps and links, and stores clean documents', async () => {
     const id = await crawl(A)
     await drain(queue, fixtureDeps(fx, queue))

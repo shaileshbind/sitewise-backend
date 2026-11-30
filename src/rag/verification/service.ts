@@ -152,7 +152,9 @@ export async function overrideVerification(admin: AdminContext, projectId: strin
   return withPlatformTx(admin, async (db) => {
     const website = await liveWebsite(db, projectId)
     const record = await insertOverride(db, projectId, { host: website.websiteHost, token: generateVerificationToken(), reason, createdBy: actorName(admin) })
-    await audit(db, { action: 'verification.override', targetType: 'website', targetId: projectId, projectId, details: { verificationId: record.id, host: record.host, reason } })
+    // The records it replaced (a valid DNS proof among them, perhaps) are named, so revoking the override later
+    // leaves a trail of what was there before.
+    await audit(db, { action: 'verification.override', targetType: 'website', targetId: projectId, projectId, details: { verificationId: record.id, host: record.host, reason, replaced: record.replaced } })
     const updated = (await getWebsite(db, projectId))!
     await syncPendingVerifications(db, updated, actorName(admin))
     const crawl = await startFirstCrawlIfVerified(db, projectId)

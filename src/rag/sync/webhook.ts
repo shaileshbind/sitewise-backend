@@ -76,9 +76,6 @@ export async function acceptSiteWebhook(
     throw refuse()
   }
 
-  const rl = await consumeRateLimit(`site-webhook:${source.id}`, PER_SOURCE_LIMIT.limit, PER_SOURCE_LIMIT.windowSeconds)
-  if (!rl.allowed) throw new ApiError('rate_limited', 'Too many requests', undefined, { 'retry-after': String(rl.retryAfterSeconds) })
-
   let body: z.infer<typeof bodySchema>
   try {
     body = bodySchema.parse(JSON.parse(rawBody))
@@ -89,8 +86,11 @@ export async function acceptSiteWebhook(
 
   const ctx = createProjectContext({ projectId: source.projectId, actor: { type: 'system', job: 'site.webhook' }, scopes: [], meta })
   return withProjectTx(ctx, async (db) => {
-    // Replay protection: each signature is accepted once.
+    // Replay protection: each signature is accepted once. Checked before the per-source limit, so replaying one
+    // captured request can't use up the site's allowance (a refusal below rolls the nonce back for a retry).
     if (!(await recordNonce(db, source.id, check.nonce))) throw refuse()
+    const rl = await consumeRateLimit(`site-webhook:${source.id}`, PER_SOURCE_LIMIT.limit, PER_SOURCE_LIMIT.windowSeconds)
+    if (!rl.allowed) throw new ApiError('rate_limited', 'Too many requests', undefined, { 'retry-after': String(rl.retryAfterSeconds) })
     const website = await getOwnWebsite(db)
     const blocked: EventResult['reason'] | null = !website || !canCrawl(website) ? (website && !website.verification.verified ? 'not_verified' : 'website_inactive') : null
     const results: EventResult[] = []

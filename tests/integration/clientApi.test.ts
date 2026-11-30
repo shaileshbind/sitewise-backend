@@ -183,6 +183,11 @@ describe('access tokens', () => {
     await changeClientStatus(adminCtx(), aClient, 'active')
     await withPlatformTx(adminCtx(), (db) => revoke(db, aSecretId))
     expect((await ask(t)).status).toBe(401)
+    // The widget can read the refusal from an allowed origin (to renew its token); an unknown origin still can't.
+    const fromShop = await ask(t, undefined, { origin: SHOP })
+    expect([fromShop.status, fromShop.headers.get('access-control-allow-origin')]).toEqual([401, SHOP])
+    const fromElsewhere = await ask(t, undefined, { origin: 'https://evil.example' })
+    expect([fromElsewhere.status, fromElsewhere.headers.get('access-control-allow-origin')]).toEqual([401, null])
   })
 
   it('10 searches a minute per visitor; the subject is never stored, only its HMAC', async () => {

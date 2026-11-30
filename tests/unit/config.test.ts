@@ -98,4 +98,10 @@ describe('log redaction', () => {
     expect(out).not.toContain('"p"')
     expect(out).toContain('rag_sk_abcdefghijkl_[redacted]')
   })
+
+  it('masks access tokens in text', () => {
+    const out = JSON.stringify(redact({ note: 'sent rag_at_eyJ2IjoxfQ.c2lnbmF0dXJlLXNpZ25hdHVyZQ as bearer' }))
+    expect(out).toContain('sent rag_at_[redacted] as bearer')
+    expect(out).not.toContain('eyJ2IjoxfQ')
+  })
 })

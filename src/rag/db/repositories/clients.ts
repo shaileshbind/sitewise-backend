@@ -232,7 +232,17 @@ export async function hardDeleteClientRows(db: PlatformDb, clientId: string): Pr
 
 export type ClientUsage = { searches: number; tokens: number; softAlertedAt: Date | null }
 
+/**
+ * The counters are behind client-level row security: without ensureClientScope they read as nothing, which for a
+ * quota would mean "unused". Fail closed instead, so a forgotten call can't switch quotas off (Phase 8 review).
+ */
+async function requireClientScope(db: ProjectDb, clientId: string): Promise<void> {
+  const { rows } = await db.query<{ c: string | null }>(`SELECT nullif(current_setting('app.client_id', true), '') AS c`)
+  if (rows[0]?.c !== clientId) throw new Error('client scope is not open for this client (call ensureClientScope first)')
+}
+
 export async function getClientUsage(db: ProjectDb, clientId: string, period: string): Promise<ClientUsage> {
+  await requireClientScope(db, clientId)
   const { rows } = await db.query<{ searches: number; tokens: string; soft_alerted_at: Date | null }>(
     `SELECT searches, tokens::text, soft_alerted_at FROM rag_client_usage_counters WHERE client_id = $1 AND period = $2`,
     [clientId, period],
@@ -242,6 +252,7 @@ export async function getClientUsage(db: ProjectDb, clientId: string, period: st
 }
 
 export async function addClientUsage(db: ProjectDb, clientId: string, period: string, searches: number, tokens: number): Promise<ClientUsage> {
+  await requireClientScope(db, clientId)
   const { rows } = await db.query<{ searches: number; tokens: string; soft_alerted_at: Date | null }>(
     `INSERT INTO rag_client_usage_counters (client_id, period, searches, tokens) VALUES ($1, $2, $3, $4)
      ON CONFLICT (client_id, period) DO UPDATE SET searches = rag_client_usage_counters.searches + $3, tokens = rag_client_usage_counters.tokens + $4

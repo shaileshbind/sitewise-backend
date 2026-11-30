@@ -6,8 +6,9 @@ import { signWebhook } from '@/rag/cms/webhookSignature'
 import { clearRobotsCache } from '@/rag/crawler/robots'
 import { crawlSchedule, startCrawl } from '@/rag/crawler/service'
 import { ensureWebsiteSource } from '@/rag/db/repositories/crawl'
+import { claimRefreshRequests, settleRefreshRequest } from '@/rag/db/repositories/sync'
 import { insertWebsite } from '@/rag/db/repositories/websites'
-import { withPlatformTx } from '@/rag/db/tx'
+import { withPlatformTx, withProjectTx } from '@/rag/db/tx'
 import { RAG_SCHEMA_STEPS } from '@/rag/db/schema'
 import { V1_OVERRIDE_REASON } from '@/rag/db/schema/v2SyncSchema'
 import type { IndexingConfig } from '@/rag/domain/websiteConfig'
@@ -31,7 +32,7 @@ import {
 import { createWebsite, setCrawlRules, updateWebsiteDetails } from '@/rag/websites/service'
 
 import { createFixtureClient, crawl, drain, fixtureDeps, MemoryQueue, siteA, siteB, startFixtureServer, type FixtureServer } from './crawlHarness'
-import { adminCtx, meta, publicResolver, rawAs, resetSchema, seedClient } from './helpers'
+import { adminCtx, meta, projectCtx, publicResolver, rawAs, resetSchema, seedClient } from './helpers'
 
 let fx: FixtureServer
 let queue: MemoryQueue
@@ -143,6 +144,14 @@ describe('domain verification', () => {
     expect(await checkNow(C)).toEqual(['verified'])
     expect(await live(C)).toMatchObject([{ status: 'verified', method: 'meta_tag' }])
 
+    // A shared host (a bucket or user folder): a tag on the website's own path doesn't prove the host.
+    fx.sites['shared.test'] = { '/': { body: '<html><head><title>Host</title></head><body>host</body></html>' }, '/~me/': { body: '' } }
+    const S = await unverified('Shared', `${fx.base('shared.test')}/~me/`)
+    const [sr] = await live(S)
+    fx.sites['shared.test']['/~me/']!.body = `<html><head><meta name="sitewise-site-verification" content="${sr!.token}"></head><body>me</body></html>`
+    expect(await checkNow(S)).toEqual(['pending'])
+    expect(fx.requests.filter((r) => r.host === 'shared.test').map((r) => r.path)).not.toContain('/~me/')
+
     // Wrong token: stays pending, with every method's reason.
     fx.sites['site-d.test'] = { '/.well-known/sitewise-verification.txt': { type: 'text/plain', body: 'someone-else' } }
     const D = await unverified('Delta', `${fx.base('site-d.test')}/`)
@@ -242,6 +251,11 @@ describe('domain verification', () => {
     expect(await scheduleVerificationChecks()).toBe(1) // the stale verified record; never the override
     const requested = await rawAs<{ project_id: string }>({ scope: 'platform' }, 'SELECT project_id FROM rag_domain_verifications WHERE check_requested_at IS NOT NULL', [])
     expect(requested.map((r) => r.project_id)).toEqual([A])
+    // A verified record whose last re-check failed is checked again the next day, not a week later.
+    await set(`UPDATE rag_domain_verifications SET check_requested_at = NULL, last_checked_at = now() - interval '25 hours', consecutive_failures = 1 WHERE id = $1`, [pending!.id])
+    expect(await scheduleVerificationChecks()).toBe(1)
+    await set(`UPDATE rag_domain_verifications SET check_requested_at = NULL, last_checked_at = now() - interval '25 hours', consecutive_failures = 0 WHERE id = $1`, [pending!.id])
+    expect(await scheduleVerificationChecks()).toBe(0)
   })
 
   it('the migration gives every existing website an override', async () => {
@@ -364,6 +378,56 @@ describe('site webhooks', () => {
     await drain(queue, deps())
     const unlinked = (await docs(A)).find((d) => path(d.normalized_url) === '/unlinked')
     expect(unlinked?.status).toBe('pending')
+  })
+
+  it('a replayed request is refused before it can use up the per-minute allowance', async () => {
+    const once = signed({ event: 'page.updated', url: `${base()}/` })
+    await acceptSiteWebhook(publicId, once.headers, once.raw, meta)
+    for (let i = 0; i < 130; i++) await expect(acceptSiteWebhook(publicId, once.headers, once.raw, meta)).rejects.toMatchObject({ code: 'unauthorized' })
+    expect((await send({ event: 'page.updated', url: `${base()}/about` })).queued).toBe(1)
+  })
+
+  it('a URL stays queued until its refresh ends: never in two jobs, counted by the cap, at most 20 per website per round', async () => {
+    const claim = () => withPlatformTx(adminCtx(), (db) => claimRefreshRequests(db, 200))
+    await send({ events: Array.from({ length: 30 }, (_, i) => ({ event: 'page.updated', url: `${base()}/p${i}` })) })
+    const first = await claim()
+    expect(first).toHaveLength(20)
+    const second = await claim()
+    expect(second).toHaveLength(10)
+    expect(await claim()).toHaveLength(0) // all in flight
+    // In-flight URLs still count: 30 queued, so a cap of 30 refuses one more.
+    await expect(send({ event: 'page.updated', url: `${base()}/extra` }, { maxQueued: 30 })).rejects.toMatchObject({ code: 'rate_limited' })
+    // Requested again while in flight: refreshed once more after its job, not twice at once.
+    await send({ event: 'page.deleted', url: `${base()}/p0`, nonce: 'again' })
+    expect(await claim()).toHaveLength(0)
+    const all = [...first, ...second]
+    const p0 = all.find((r) => r.url === `${base()}/p0`)!
+    const p1 = all.find((r) => r.url === `${base()}/p1`)!
+    await withProjectTx(projectCtx(A), (db) => settleRefreshRequest(db, p0.url, p0.requestedAt))
+    await withProjectTx(projectCtx(A), (db) => settleRefreshRequest(db, p1.url, p1.requestedAt))
+    expect((await claim()).map((r) => [r.url, r.event])).toEqual([[p0.url, 'page.deleted']])
+    expect((await queued()).map((q) => q.url)).not.toContain(p1.url)
+  })
+
+  it('a known page whose canonical names a new URL is still held to the page limit', async () => {
+    await send({ event: 'page.created', url: `${base()}/about` })
+    await drain(queue, deps())
+    const about = fx.sites['site-a.test']!['/about']!
+    const original = about.body!
+    about.body = original.replace('<head>', '<head><link rel="canonical" href="/about-us">')
+    try {
+      await rawAs({ scope: 'platform' }, `UPDATE rag_websites SET indexing_config = indexing_config || '{"maxPages": 1}' WHERE project_id = $1`, [A])
+      await send({ event: 'page.updated', url: `${base()}/about`, nonce: 'canonical' })
+      await drain(queue, deps())
+      expect((await docs(A)).map((d) => path(d.normalized_url))).toEqual(['/about'])
+      // Control: with room under the limit, the same refresh stores the canonical page.
+      await rawAs({ scope: 'platform' }, `UPDATE rag_websites SET indexing_config = indexing_config || '{"maxPages": 5}' WHERE project_id = $1`, [A])
+      await send({ event: 'page.updated', url: `${base()}/about`, nonce: 'canonical-2' })
+      await drain(queue, deps())
+      expect((await docs(A)).map((d) => path(d.normalized_url)).sort()).toEqual(['/about', '/about-us'])
+    } finally {
+      about.body = original
+    }
   })
 
   it('a new URL counts against the page limit; known pages still refresh', async () => {

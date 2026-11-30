@@ -96,6 +96,25 @@ describe('server-sent events', () => {
     expect(text.trimEnd().endsWith('"requestId":"req_1"}}')).toBe(true)
     expect(text).toContain('event: error\ndata: {"error":{"code":"provider_unavailable"')
   })
+
+  it('aborts the work at the time limit, and when the client goes away', async () => {
+    const signals: AbortSignal[] = []
+    const hang = (emit: (e: string, d: unknown) => void, signal: AbortSignal) => {
+      signals.push(signal)
+      emit('status', { stage: 'generating' })
+      return new Promise<never>(() => {})
+    }
+    const timed = await streamEvents(hang, () => {}, { requestId: 'req_2', headers: {}, maxMs: 50 })
+    await timed.text()
+    expect(signals[0]!.aborted).toBe(true)
+
+    const left = await streamEvents(hang, () => {}, { requestId: 'req_3', headers: {}, maxMs: 60_000 })
+    const reader = left.body!.getReader()
+    await reader.read()
+    expect(signals[1]!.aborted).toBe(false)
+    await reader.cancel()
+    expect(signals[1]!.aborted).toBe(true)
+  })
 })
 
 describe('widget settings', () => {

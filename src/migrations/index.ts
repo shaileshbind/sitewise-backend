@@ -10,6 +10,7 @@ import * as migration_20261128_170000_rag_bedrock from './20261128_170000_rag_be
 import * as migration_20261128_190000_rag_v2_sync from './20261128_190000_rag_v2_sync';
 import * as migration_20261130_090000_rag_v2_integration from './20261130_090000_rag_v2_integration';
 import * as migration_20261130_150000_rag_v2_analytics from './20261130_150000_rag_v2_analytics';
+import * as migration_20261130_180000_rag_v2_hardening from './20261130_180000_rag_v2_hardening';
 
 export const migrations = [
   {
@@ -71,5 +72,10 @@ export const migrations = [
     up: migration_20261130_150000_rag_v2_analytics.up,
     down: migration_20261130_150000_rag_v2_analytics.down,
     name: '20261130_150000_rag_v2_analytics'
+  },
+  {
+    up: migration_20261130_180000_rag_v2_hardening.up,
+    down: migration_20261130_180000_rag_v2_hardening.down,
+    name: '20261130_180000_rag_v2_hardening'
   },
 ];

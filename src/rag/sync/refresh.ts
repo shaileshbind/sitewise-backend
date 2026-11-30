@@ -8,6 +8,7 @@ import { fetcherFor, storePage, type CrawlerDeps } from '../crawler/worker'
 import { getOwnClient } from '../db/repositories/clients'
 import { activeCrawlJob } from '../db/repositories/crawl'
 import { countWebsitePages, findWebsiteDocument, recordMiss, touchDocument } from '../db/repositories/documents'
+import { deferRefreshRequest, settleRefreshRequest } from '../db/repositories/sync'
 import { canCrawl, getOwnWebsite } from '../db/repositories/websites'
 import { withProjectTx } from '../db/tx'
 import { pageCap } from '../domain/limits'
@@ -15,7 +16,7 @@ import { consumeRateLimit } from '../http/rateLimit'
 import { backoffSeconds, type JobPayloads } from '../jobs/queue'
 import { log } from '../logging/logger'
 import { FetchBlockedError, FetchFailedError, HTML_TYPES } from '../net/safeFetch'
-import { createProjectContext } from '../tenancy/context'
+import { createProjectContext, type ProjectContext } from '../tenancy/context'
 
 /**
  * `page.refresh` (PLAN_V2 §10): one URL from a site webhook, outside any crawl job (a crawl may run at the same
@@ -35,6 +36,13 @@ const DEFAULT_MISS_THRESHOLD = 3
 
 export async function handlePageRefresh(data: JobPayloads['page.refresh'], deps: CrawlerDeps): Promise<RefreshOutcome> {
   const ctx = createProjectContext({ projectId: data.projectId, actor: { type: 'system', job: 'page.refresh' }, scopes: [], meta: { requestId: 'job_page.refresh', ip: null } })
+  const outcome = await refreshPage(ctx, data, deps)
+  // Deferred: a retry job holds the outbox row, or the row is back in the outbox waiting for a politeness slot.
+  if (outcome !== 'deferred') await withProjectTx(ctx, (db) => settleRefreshRequest(db, data.url, data.requestedAt))
+  return outcome
+}
+
+async function refreshPage(ctx: ProjectContext, data: JobPayloads['page.refresh'], deps: CrawlerDeps): Promise<RefreshOutcome> {
   const attempt = data.attempt ?? 0
   const retry = async (delaySeconds: number): Promise<RefreshOutcome> => {
     if (attempt + 1 >= MAX_ATTEMPTS) return 'skipped'
@@ -75,8 +83,8 @@ export async function handlePageRefresh(data: JobPayloads['page.refresh'], deps:
     if (delayMs > 0) {
       const rl = await consumeRateLimit(`crawlhost:${target.host}`, 1, Math.max(1, Math.ceil(delayMs / 1000)))
       if (!rl.allowed) {
-        // Waiting for a politeness slot isn't a failed attempt.
-        await deps.queue.send('page.refresh', data, { singletonKey: `refresh:${data.projectId}:${createHash('sha256').update(url).digest('hex').slice(0, 32)}:wait:${Date.now()}`, groupId: data.projectId, startAfterSeconds: rl.retryAfterSeconds })
+        // Waiting for a politeness slot isn't a failed attempt: the row goes back to the outbox, no new job.
+        await withProjectTx(ctx, (db) => deferRefreshRequest(db, data.url, rl.retryAfterSeconds))
         return 'deferred'
       }
     }
@@ -104,8 +112,21 @@ export async function handlePageRefresh(data: JobPayloads['page.refresh'], deps:
     const finalUrl = normalizeCrawlUrl(res.url) ?? url
     const key = page.canonical && inHostScope(new URL(page.canonical).hostname, scope) ? page.canonical : finalUrl
     if (isExcluded(key, website.indexingConfig.excludePatterns)) return 'skipped'
-    // Seen by an unfinished crawl, so that crawl's end-of-run sweep doesn't count the page as missing.
-    const saved = await withProjectTx(ctx, (db) => storePage(db, { key, page, res, crawlJobId: activeCrawlId }))
+    // Seen by an unfinished crawl, so that crawl's end-of-run sweep doesn't count the page as missing. The page limit
+    // is checked again on the key actually stored (a canonical or redirect target can be a new page), under the
+    // website row's lock so concurrent refreshes can't overshoot it.
+    const saved = await withProjectTx(ctx, async (db) => {
+      if (key !== url && !(await findWebsiteDocument(db, key))) {
+        await db.query(`SELECT 1 FROM rag_websites WHERE project_id = $1 FOR UPDATE`, [ctx.projectId])
+        const client = await getOwnClient(db)
+        if (!client || (await countWebsitePages(db)) >= pageCap(getCoreEnv().CRAWLER_MAX_PAGES, client.limits, website.indexingConfig.maxPages)) return null
+      }
+      return storePage(db, { key, page, res, crawlJobId: activeCrawlId })
+    })
+    if (!saved) {
+      log.info('page refresh skipped: page limit reached', { projectId: ctx.projectId })
+      return 'skipped'
+    }
     return saved.changed ? 'stored' : 'unchanged'
   } catch (err) {
     if (err instanceof FetchFailedError && err.retryable) return retry(backoffSeconds(attempt + 1))

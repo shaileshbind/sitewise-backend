@@ -84,10 +84,10 @@ export function fileHoldsToken(text: string, token: string): boolean {
   })
 }
 
-/** Whether an HTML page has `<meta name="sitewise-site-verification" content="<token>">`. */
+/** Whether an HTML page has `<meta name="sitewise-site-verification" content="<token>">` in its head (not in user content). */
 export function pageHasMetaToken(html: string, token: string): boolean {
   const { document } = parseHTML(html)
-  const metas = (document as unknown as { querySelectorAll: (s: string) => ArrayLike<{ getAttribute: (n: string) => string | null }> }).querySelectorAll('meta[name]')
+  const metas = (document as unknown as { querySelectorAll: (s: string) => ArrayLike<{ getAttribute: (n: string) => string | null }> }).querySelectorAll('head > meta[name]')
   return Array.from(metas).some((m) => (m.getAttribute('name') ?? '').trim().toLowerCase() === VERIFICATION_NAME && (m.getAttribute('content') ?? '').trim() === token)
 }
 
@@ -107,7 +107,7 @@ export async function checkFile(host: string, token: string, websiteUrl: string,
   }
 }
 
-/** Meta tag on the website's start page (for an allowed subdomain, on its home page). */
+/** Meta tag in the head of the host's root page (`https://<host>/`), never a deeper path. */
 export async function checkMeta(host: string, token: string, websiteUrl: string, deps: CheckDeps = {}): Promise<CheckResult> {
   const url = instructionsFor(token, host, websiteUrl).meta!.url
   const fetcher = fetcherFor(host, deps)

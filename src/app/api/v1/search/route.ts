@@ -20,7 +20,7 @@ const body = z.object({ query: z.string().max(MAX_QUERY_CHARS * 4), stream: z.bo
 
 export const OPTIONS = route({ name: 'search.preflight', ipLimit: { limit: 120, windowSeconds: 60 } }, async ({ req }) => preflight(req))
 
-export const POST = route({ name: 'search', ipLimit: { limit: 60, windowSeconds: 60 } }, async ({ req, requestId, ip }) => {
+export const POST = route({ name: 'search', ipLimit: { limit: 60, windowSeconds: 60 }, browser: true }, async ({ req, requestId, ip }) => {
   const caller = await authenticate(req, { requestId, ip }, ['secret', 'publishable', 'token'])
   return withCors(caller, async () => {
     await consumeSearchLimits(caller, await ownerOf(caller))
@@ -29,7 +29,7 @@ export const POST = route({ name: 'search', ipLimit: { limit: 60, windowSeconds:
     if (!stream) return jsonResponse(publicResult(requestId, await runSearch(caller.ctx, query, options)), { requestId, headers: caller.cors })
 
     return streamEvents(
-      (emit) => runSearch(caller.ctx, query, { ...options, onStage: (stage) => emit('status', { stage }) }),
+      (emit, signal) => runSearch(caller.ctx, query, { ...options, signal, onStage: (stage) => emit('status', { stage }) }),
       (result, emit) => {
         const r = publicResult(requestId, result)
         for (const delta of answerPieces(r.answer)) emit('answer', { delta })

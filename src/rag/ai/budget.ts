@@ -2,6 +2,7 @@ import { z } from 'zod'
 
 import { getPool } from '../db/pool'
 import { consumeRateLimit } from '../http/rateLimit'
+import { log } from '../logging/logger'
 
 /**
  * Platform-wide budget for the embedding provider, shared by every worker through Postgres, so the combined load of
@@ -68,13 +69,18 @@ export async function reserveIndexShare(clientId: string, budget: EmbedBudget = 
 
 /**
  * Search queries share the embedding budget with indexing. All queries together may use at most half of the daily
- * requests, and one client at most AI_QUERY_PROJECT_RPD (default a quarter). A flood of searches on one client's
- * public key then can't stop indexing, or every other client's search, for the rest of the day (ADR-030).
+ * requests, and one client (all its websites) at most AI_QUERY_CLIENT_RPD, default a tenth. A flood of searches on
+ * public keys then can't stop indexing, or every other client's search, for the rest of the day (ADR-030, Phase 8).
+ * AI_QUERY_PROJECT_RPD is the older name, still read.
  */
-export async function reserveQueryEmbedBudget(projectId: string, tokens: number, budget: EmbedBudget = embedBudgetFromEnv(), env: Record<string, string | undefined> = process.env): Promise<BudgetDecision> {
-  const mine = await consumeRateLimit(`project:${projectId}:embed:query:day`, projectDailyCap(env.AI_QUERY_PROJECT_RPD, Math.ceil(budget.requestsPerDay / 4)), 86_400)
+export async function reserveQueryEmbedBudget(clientId: string, tokens: number, budget: EmbedBudget = embedBudgetFromEnv(), env: Record<string, string | undefined> = process.env): Promise<BudgetDecision> {
+  const share = projectDailyCap(env.AI_QUERY_CLIENT_RPD || env.AI_QUERY_PROJECT_RPD, Math.ceil(budget.requestsPerDay / 10))
+  const mine = await consumeRateLimit(`client:${clientId}:embed:query:day`, share, 86_400)
   if (!mine.allowed) return { ok: false, retryAfterSeconds: mine.retryAfterSeconds, reason: 'client query share per day' }
   const all = await consumeRateLimit('global:embed:query:day', Math.max(1, Math.ceil(budget.requestsPerDay / 2)), 86_400)
-  if (!all.allowed) return { ok: false, retryAfterSeconds: all.retryAfterSeconds, reason: 'query share per day' }
+  if (!all.allowed) {
+    log.error('platform search-query embedding budget used up for the day', { event: 'ai_budget_exhausted', budget: 'embed_query', requestsPerDay: budget.requestsPerDay })
+    return { ok: false, retryAfterSeconds: all.retryAfterSeconds, reason: 'query share per day' }
+  }
   return reserveEmbedBudget(tokens, budget)
 }

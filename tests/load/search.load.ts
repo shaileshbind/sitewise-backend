@@ -19,7 +19,7 @@ import { adminCtx, projectCtx, publicResolver, rawAs, resetSchema, seedClient } 
 /**
  * Load test of the search path that this platform owns: key lookup, rate limits, quota, query embedding call,
  * hybrid SQL on real pgvector, prompt building, answer validation and logging. AI providers are fakes (a fixed
- * delay can be added with LOAD_MODEL_MS), so the numbers are the platform's own overhead, not Gemini's latency,
+ * delay can be added with LOAD_MODEL_MS), so the numbers are the platform's own overhead, not the provider's latency,
  * and the run costs no quota.
  *
  *   npm run test:load                       3 clients × 200 pages (~2,400 chunks)
@@ -68,8 +68,7 @@ function percentile(sorted: number[], p: number): number {
 const REPORT = process.env.LOAD_REPORT_FILE ?? 'load-report.txt'
 function report(text: string) {
   console.log(text)
-  appendFileSync(REPORT, `${text}
-`)
+  appendFileSync(REPORT, `${text}\n`)
 }
 
 let ipCounter = 0
@@ -129,10 +128,8 @@ async function runLevel(concurrency: number, total: number) {
 }
 
 beforeAll(async () => {
-  writeFileSync(REPORT, `Search load test, ${new Date().toISOString()}
-`)
   writeFileSync(REPORT, `Search load test, ${new Date().toISOString()}\n`)
-  // The platform-wide AI budgets protect the Gemini free tier; the fakes don't need them.
+  // The platform-wide AI budgets protect the provider quota; the fakes don't need them.
   Object.assign(process.env, { AI_CHAT_RPM: '1000000', AI_CHAT_RPD: '1000000', AI_EMBED_RPM: '1000000', AI_EMBED_TPM: '100000000', AI_EMBED_RPD: '1000000' })
   await resetSchema()
   registerEmbeddingProvider('bedrock', (space) => createFakeEmbedder({ dimensions: space.dimensions, model: space.model }))

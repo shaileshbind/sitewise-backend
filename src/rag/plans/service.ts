@@ -1,6 +1,6 @@
 import { z } from 'zod'
 
-import { audit } from '../db/repositories/audit'
+import { audit, changedValues } from '../db/repositories/audit'
 import { getPlan, insertPlan, updatePlan, type Plan } from '../db/repositories/plans'
 import { withPlatformTx } from '../db/tx'
 import { ApiError } from '../http/errors'
@@ -46,12 +46,14 @@ export async function createPlan(admin: AdminContext, input: z.infer<typeof plan
 /** Changes apply to every client on the plan from their next check (limits are read live, not copied). */
 export async function changePlan(admin: AdminContext, planId: number, patch: z.infer<typeof planPatchSchema>): Promise<Plan> {
   return withPlatformTx(admin, async (db) => {
-    if (!(await getPlan(db, planId))) throw new ApiError('not_found', 'Plan not found')
+    const before = await getPlan(db, planId)
+    if (!before) throw new ApiError('not_found', 'Plan not found')
     const plan = await updatePlan(db, planId, patch).catch((err: unknown) => {
       if (isUniqueViolation(err)) throw new ApiError('conflict', 'A plan with this code already exists')
       throw err
     })
-    await audit(db, { action: 'plan.update', targetType: 'plan', targetId: String(planId), details: { fields: Object.keys(patch) } })
+    const changes = changedValues(before, plan!, Object.keys(patch).filter((k) => k !== 'name') as (keyof Plan)[])
+    await audit(db, { action: 'plan.update', targetType: 'plan', targetId: String(planId), details: { fields: Object.keys(patch), changes } })
     return plan!
   })
 }

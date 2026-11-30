@@ -3,6 +3,7 @@ import { z } from 'zod'
 
 import { answerProvider, getAiEnv, getCoreEnv } from '../config/env'
 import { consumeRateLimit } from '../http/rateLimit'
+import { log } from '../logging/logger'
 import { createBedrockChat } from './bedrock'
 import { projectDailyCap } from './budget'
 import { EmbeddingError } from './embeddings'
@@ -33,6 +34,8 @@ export interface ChatProvider {
 
 export class ChatError extends EmbeddingError {
   override name = 'ChatError'
+  /** Tokens the provider billed although the call failed (a refusal, or output cut at the limit). */
+  usage?: { promptTokens: number; completionTokens: number }
 }
 
 // --- Gemini --------------------------------------------------------------------------------------------------------
@@ -159,19 +162,25 @@ export function chatBudgetFromEnv(env: Record<string, string | undefined> = proc
 }
 
 /**
- * One client may use at most AI_CHAT_PROJECT_RPD answers a day (default half the platform's daily budget), so a
- * single client, or someone replaying its public publishable key, can't use up every other client's answers.
+ * One client (company, across all its websites) may use at most AI_CHAT_CLIENT_RPD answers a day, default a tenth
+ * of the platform's daily budget. Someone replaying public publishable keys then needs ten clients' keys, not two,
+ * to use up everyone's answers for the day (Phase 8 review). AI_CHAT_PROJECT_RPD is the older name, still read.
  */
 export async function reserveChatBudget(
-  projectId: string,
+  clientId: string,
   budget = chatBudgetFromEnv(),
   env: Record<string, string | undefined> = process.env,
 ): Promise<{ ok: true } | { ok: false; retryAfterSeconds: number }> {
-  const mine = await consumeRateLimit(`project:${projectId}:chat:day`, projectDailyCap(env.AI_CHAT_PROJECT_RPD, Math.ceil(budget.requestsPerDay / 2)), 86_400)
+  const share = projectDailyCap(env.AI_CHAT_CLIENT_RPD || env.AI_CHAT_PROJECT_RPD, Math.ceil(budget.requestsPerDay / 10))
+  const mine = await consumeRateLimit(`client:${clientId}:chat:day`, share, 86_400)
   if (!mine.allowed) return { ok: false, retryAfterSeconds: mine.retryAfterSeconds }
   const minute = await consumeRateLimit('global:chat:requests', budget.requestsPerMinute, 60)
   if (!minute.allowed) return { ok: false, retryAfterSeconds: minute.retryAfterSeconds }
   const day = await consumeRateLimit('global:chat:requests:day', budget.requestsPerDay, 86_400)
-  if (!day.allowed) return { ok: false, retryAfterSeconds: day.retryAfterSeconds }
+  if (!day.allowed) {
+    // Every client is refused until 00:00 UTC: worth an alert (RUNBOOK §5).
+    log.error('platform answer budget used up for the day', { event: 'ai_budget_exhausted', budget: 'chat', requestsPerDay: budget.requestsPerDay })
+    return { ok: false, retryAfterSeconds: day.retryAfterSeconds }
+  }
   return { ok: true }
 }

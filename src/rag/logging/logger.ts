@@ -9,10 +9,12 @@ const minLevel = LEVELS[(process.env.LOG_LEVEL as Level) in LEVELS ? (process.en
 
 const SECRET_KEY = /secret|token|password|passwd|authorization|cookie|api[-_]?key|credential_hash|^hash$|pepper|encryption|private/i
 const TOKEN_IN_TEXT = /rag_(sk|pk)_([a-z2-7]{12})_[A-Za-z0-9_-]{43}/g
+// Access tokens (ADR-047): payload and signature both go; the prefix stays so the kind is visible.
+const ACCESS_TOKEN_IN_TEXT = /rag_at_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g
 
 export function redact(value: unknown, depth = 0): unknown {
   if (depth > 6) return '[depth]'
-  if (typeof value === 'string') return value.replace(TOKEN_IN_TEXT, 'rag_$1_$2_[redacted]')
+  if (typeof value === 'string') return value.replace(TOKEN_IN_TEXT, 'rag_$1_$2_[redacted]').replace(ACCESS_TOKEN_IN_TEXT, 'rag_at_[redacted]')
   if (Buffer.isBuffer(value)) return '[bytes]'
   if (value instanceof Error) return { name: value.name, message: redact(value.message, depth + 1) }
   if (Array.isArray(value)) return value.slice(0, 50).map((v) => redact(v, depth + 1))

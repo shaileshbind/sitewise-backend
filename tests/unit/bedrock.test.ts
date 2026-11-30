@@ -119,12 +119,13 @@ describe('Claude on Bedrock', () => {
     expect(chat.provider).toBe('bedrock')
   })
 
-  it('turns refusals and truncated output into non-retryable errors', async () => {
+  it('turns refusals and truncated output into non-retryable errors that still carry the billed tokens', async () => {
     for (const stop_reason of ['refusal', 'max_tokens'] as const) {
       const chat = createBedrockChat({ region: 'ap-south-1', model: 'm', create: async () => ({ content: [], stop_reason, usage }) })
       const err = await chat.generate({ system: '', user: '', temperature: 0, maxOutputTokens: 10, jsonSchema: {} }).catch((e: unknown) => e)
       expect(err).toBeInstanceOf(ChatError)
       expect((err as ChatError).retryable).toBe(false)
+      expect((err as ChatError).usage).toEqual({ promptTokens: 120, completionTokens: 30 })
     }
   })
 

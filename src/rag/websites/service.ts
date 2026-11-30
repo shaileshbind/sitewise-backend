@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { issueCredential, type IssuedCredential } from '../credentials/service'
 import { stopWebsiteCrawls } from '../crawler/service'
 import { inHostScope, normalizeAllowedSubdomain, normalizeCrawlUrl } from '../crawler/urls'
-import { audit } from '../db/repositories/audit'
+import { audit, changedValues } from '../db/repositories/audit'
 import { getClient, type Client } from '../db/repositories/clients'
 import {
   countLiveWebsites,
@@ -194,8 +194,11 @@ export async function updateWebsiteDetails(
       targetType: 'website',
       targetId: projectId,
       projectId,
-      // Field names only: values may include admin-written prompt text.
-      details: { fields: Object.keys(patch).filter((k) => patch[k as keyof typeof patch] !== undefined) },
+      // Field names, plus old and new values of scope, privacy and limit fields (never prompt text).
+      details: {
+        fields: Object.keys(patch).filter((k) => patch[k as keyof typeof patch] !== undefined),
+        changes: changedValues(before, updated, ['websiteUrl', 'includeSubdomains', 'storeAnswers', 'logRetentionDays', 'quotaMonthlyRequests', 'quotaMonthlyTokens', 'quotaSoftPct']),
+      },
     })
     return updated
   })

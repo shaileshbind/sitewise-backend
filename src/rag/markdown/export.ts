@@ -81,16 +81,28 @@ export function markdownPath(url: string, opts: { withHost?: boolean } = {}): st
   return opts.withHost ? `${segment(u.hostname)}/${path}` : path
 }
 
-/** File names for a set of pages: collisions (two URLs mapping to one name) get `--<pageId>` before `.md`. */
+/**
+ * File names for a set of pages, unique even on a case-insensitive file system: names that collide (two URLs
+ * mapping to one name, or differing only in case) get `--<pageId>` before `.md`; a renamed entry that still meets
+ * another name gets the next free number.
+ */
 export function uniqueMarkdownPaths(pages: { pageId: string; url: string }[], opts: { withHost?: boolean } = {}): Map<string, string> {
   const byPath = new Map<string, string[]>()
   for (const p of pages) {
-    const path = markdownPath(p.url, opts)
-    byPath.set(path, [...(byPath.get(path) ?? []), p.pageId])
+    const key = markdownPath(p.url, opts).toLowerCase()
+    byPath.set(key, [...(byPath.get(key) ?? []), p.pageId])
   }
   const out = new Map<string, string>()
-  for (const [path, ids] of byPath) {
-    for (const id of ids) out.set(id, ids.length === 1 ? path : path.replace(/\.md$/, `--${id}.md`))
+  const taken = new Set<string>()
+  const claim = (name: string) => {
+    let candidate = name
+    for (let n = 2; taken.has(candidate.toLowerCase()); n++) candidate = name.replace(/\.md$/, `-${n}.md`)
+    taken.add(candidate.toLowerCase())
+    return candidate
   }
+  // Names without a collision first, so a renamed entry can't take a real page's name.
+  const byId = new Map(pages.map((p) => [p.pageId, markdownPath(p.url, opts)]))
+  for (const ids of byPath.values()) if (ids.length === 1) out.set(ids[0]!, claim(byId.get(ids[0]!)!))
+  for (const ids of byPath.values()) if (ids.length > 1) for (const id of ids) out.set(id, claim(byId.get(id)!.replace(/\.md$/, `--${id}.md`)))
   return out
 }

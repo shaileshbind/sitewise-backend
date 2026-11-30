@@ -49,7 +49,8 @@ describe('verification coverage', () => {
     expect(i.dns).toEqual({ name: 'docs.acme.com', value: `sitewise-site-verification=${'t'.repeat(32)}` })
     expect(i.file).toEqual({ url: 'https://docs.acme.com/.well-known/sitewise-verification.txt', content: 't'.repeat(32) })
     expect(i.meta?.url).toBe('https://docs.acme.com/')
-    expect(instructionsFor('t'.repeat(32), 'www.acme.com', 'https://www.acme.com/start').meta?.url).toBe('https://www.acme.com/start')
+    // Always the host's root page, even when the website starts on a path.
+    expect(instructionsFor('t'.repeat(32), 'www.acme.com', 'https://www.acme.com/start').meta?.url).toBe('https://www.acme.com/')
     const wild = instructionsFor('t'.repeat(32), '*.acme.com', 'https://www.acme.com/')
     expect([wild.dns.name, wild.file, wild.meta]).toEqual(['acme.com', null, null])
   })
@@ -91,6 +92,8 @@ describe('verification checks', () => {
     expect(pageHasMetaToken(`<html><head><meta name="SITEWISE-SITE-VERIFICATION" content=" ${token} "></head></html>`, token)).toBe(true)
     expect(pageHasMetaToken(`<meta name="sitewise-site-verification" content="${token}x">`, token)).toBe(false)
     expect(pageHasMetaToken(`<meta property="sitewise-site-verification" content="${token}">`, token)).toBe(false)
+    // Only in the head: a tag inside user content (a comment, a forum post) proves nothing.
+    expect(pageHasMetaToken(`<html><head><title>x</title></head><body><div><meta name="sitewise-site-verification" content="${token}"></div></body></html>`, token)).toBe(false)
   })
 })
 

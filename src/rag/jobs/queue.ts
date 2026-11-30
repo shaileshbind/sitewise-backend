@@ -12,7 +12,8 @@ export type JobPayloads = {
   'embed.reembed': { projectId: string; spaceId: number }
   'domain.verify': { projectId: string; verificationId: string }
   /** One URL from a site webhook. The URL is re-checked against the website's own scope before anything is fetched. */
-  'page.refresh': { projectId: string; url: string; event: 'page.created' | 'page.updated' | 'page.deleted'; attempt?: number }
+  /** `requestedAt`: the outbox row's request time when it was claimed; the row is cleared on completion only if it wasn't re-requested since. */
+  'page.refresh': { projectId: string; url: string; event: 'page.created' | 'page.updated' | 'page.deleted'; attempt?: number; requestedAt?: string }
 }
 
 export type JobName = keyof JobPayloads

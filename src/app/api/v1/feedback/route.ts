@@ -27,7 +27,7 @@ const FEEDBACK_PER_MINUTE = 60
 
 export const OPTIONS = route({ name: 'feedback.preflight', ipLimit: { limit: 120, windowSeconds: 60 } }, async ({ req }) => preflight(req))
 
-export const POST = route({ name: 'feedback', ipLimit: { limit: 60, windowSeconds: 60 } }, async ({ req, requestId, ip }) => {
+export const POST = route({ name: 'feedback', ipLimit: { limit: 60, windowSeconds: 60 }, browser: true }, async ({ req, requestId, ip }) => {
   const caller = await authenticate(req, { requestId, ip }, ['secret', 'publishable', 'token'])
   return withCors(caller, async () => {
     const rl = await consumeRateLimit(`cred:${caller.credentialId}:feedback`, FEEDBACK_PER_MINUTE, 60)

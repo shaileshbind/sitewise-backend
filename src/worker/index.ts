@@ -47,7 +47,8 @@ async function main(): Promise<void> {
   const queue = pgBossQueue(boss)
   const deps: CrawlerDeps = { queue }
 
-  await boss.work<JobPayloads['crawl.plan']>('crawl.plan', { batchSize: 1, localConcurrency: 2 }, async ([job]) => {
+  // One plan per website at a time, so a slow (or stalling) site can't hold both planning slots.
+  await boss.work<JobPayloads['crawl.plan']>('crawl.plan', { batchSize: 1, localConcurrency: 2, groupConcurrency: 1 }, async ([job]) => {
     if (job) await handleCrawlPlan(job.data, deps)
   })
   await boss.work<JobPayloads['crawl.page']>(

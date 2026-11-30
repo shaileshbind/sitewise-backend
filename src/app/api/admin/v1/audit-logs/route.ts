@@ -8,6 +8,8 @@ import { parseOr400, searchParamsObject } from '@/rag/http/route'
 const query = z
   .object({
     projectId: z.uuid().optional(),
+    /** A client's events have no project: find them by target (the client ID), or any other target ID. */
+    targetId: z.string().max(100).optional(),
     action: z.string().max(100).optional(),
     actorId: z.string().max(100).optional(),
     from: z.iso.datetime({ offset: true }).optional(),
@@ -23,6 +25,7 @@ export const GET = adminRoute('audit.list', async ({ req, admin }) => {
   const items = await withPlatformTx(admin, (db) =>
     listAudit(db, {
       projectId: q.projectId,
+      targetId: q.targetId,
       action: q.action,
       actorId: q.actorId,
       from: q.from ? new Date(q.from) : undefined,

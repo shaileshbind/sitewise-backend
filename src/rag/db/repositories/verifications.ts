@@ -93,11 +93,17 @@ export async function insertPendingVerifications(db: PlatformDb | ProjectDb, pro
   return rows.map(toVerification)
 }
 
-/** Replaces the live record of `host` (if any) with a verified admin override. */
-export async function insertOverride(db: PlatformDb, projectId: string, o: { host: string; token: string; reason: string; createdBy: string }): Promise<Verification> {
-  await db.query(
-    `UPDATE rag_domain_verifications SET status = 'revoked', revoked_at = now(), check_requested_at = NULL, updated_at = now()
-     WHERE project_id = $1 AND host = $2 AND status <> 'revoked'`,
+/** Replaces the live record of `host` (if any) with a verified admin override; `replaced` lists what it revoked. */
+export async function insertOverride(
+  db: PlatformDb,
+  projectId: string,
+  o: { host: string; token: string; reason: string; createdBy: string },
+): Promise<Verification & { replaced: { id: string; method: string; status: string }[] }> {
+  const replaced = await db.query<{ id: string; method: string; status: string }>(
+    `UPDATE rag_domain_verifications v SET status = 'revoked', revoked_at = now(), check_requested_at = NULL, updated_at = now()
+     FROM (SELECT id, status AS old_status FROM rag_domain_verifications WHERE project_id = $1 AND host = $2 AND status <> 'revoked' FOR UPDATE) o
+     WHERE v.id = o.id
+     RETURNING v.id::text, v.method, o.old_status AS status`,
     [projectId, o.host],
   )
   const { rows } = await db.query<Row>(
@@ -105,7 +111,7 @@ export async function insertOverride(db: PlatformDb, projectId: string, o: { hos
      VALUES ($1, $2, 'admin_override', $3, 'verified', true, $4, $5, now()) RETURNING ${COLUMNS}`,
     [projectId, o.host, o.token, o.reason, o.createdBy],
   )
-  return toVerification(rows[0]!)
+  return { ...toVerification(rows[0]!), replaced: replaced.rows }
 }
 
 export async function revokeVerificationRow(db: PlatformDb, projectId: string, id: string): Promise<Verification | null> {
@@ -153,8 +159,9 @@ export async function claimVerificationChecks(db: PlatformDb, limit: number): Pr
 }
 
 /**
- * Queues the checks that are due: verified records weekly (overrides never), failed records daily so a fix is
- * noticed, and new pending records hourly for their first week so the first crawl can start by itself.
+ * Queues the checks that are due: verified records weekly (overrides never), but daily once a re-check has failed,
+ * so a domain that changed hands stops being crawled within days rather than weeks (Phase 8 review); failed records
+ * daily so a fix is noticed; and new pending records hourly for their first week so the first crawl can start by itself.
  */
 export async function requestDueChecks(db: PlatformDb, limit = 500): Promise<number> {
   const r = await db.query(
@@ -167,6 +174,7 @@ export async function requestDueChecks(db: PlatformDb, limit = 500): Promise<num
          AND w.deleted_at IS NULL AND k.status <> 'pending_deletion'
          AND (
            (v.status = 'verified' AND coalesce(v.last_checked_at, v.verified_at) < now() - interval '7 days')
+           OR (v.status = 'verified' AND v.consecutive_failures > 0 AND v.last_checked_at < now() - interval '1 day')
            OR (v.status = 'failed' AND coalesce(v.last_checked_at, v.created_at) < now() - interval '1 day')
            OR (v.status = 'pending' AND v.created_at > now() - interval '7 days' AND coalesce(v.last_checked_at, '-infinity') < now() - interval '1 hour')
          )

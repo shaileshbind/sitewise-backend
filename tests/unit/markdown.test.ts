@@ -151,4 +151,19 @@ describe('export', () => {
     ])
     expect([...paths.values()].sort()).toEqual(['a-b--1.md', 'a-b--2.md', 'c.md'])
   })
+
+  it('names stay unique on case-insensitive file systems', () => {
+    const paths = uniqueMarkdownPaths([
+      { pageId: '1', url: 'https://shop.example/About' },
+      { pageId: '2', url: 'https://shop.example/about' },
+      { pageId: '5', url: 'https://shop.example/a' },
+      { pageId: '6', url: 'https://shop.example/a.html' },
+      // A real path can't produce a renamed entry's `--`: segments collapse it.
+      { pageId: '7', url: 'https://shop.example/a--5' },
+    ])
+    const names = [...paths.values()]
+    expect(new Set(names.map((n) => n.toLowerCase())).size).toBe(names.length)
+    expect([paths.get('1'), paths.get('2')]).toEqual(['About--1.md', 'about--2.md'])
+    expect([paths.get('5'), paths.get('6'), paths.get('7')]).toEqual(['a--5.md', 'a--6.md', 'a-5.md'])
+  })
 })

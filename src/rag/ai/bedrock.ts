@@ -168,10 +168,12 @@ export function createBedrockChat(o: BedrockChatOptions): ChatProvider {
       output_config: { effort: 'low', format: { type: 'json_schema', schema: strictSchema(req.jsonSchema) } },
     }
     const res = o.create ? await o.create(params) : await client!.messages.create(params, { signal: req.signal })
-    if (res.stop_reason === 'refusal') throw new ChatError('generation provider declined the request', false)
-    if (res.stop_reason === 'max_tokens') throw new ChatError('generation provider ran out of output tokens', false)
+    const spent = { promptTokens: res.usage.input_tokens, completionTokens: res.usage.output_tokens }
+    // Both are billed, so the tokens travel with the error and are still recorded and metered.
+    if (res.stop_reason === 'refusal') throw Object.assign(new ChatError('generation provider declined the request', false), { usage: spent })
+    if (res.stop_reason === 'max_tokens') throw Object.assign(new ChatError('generation provider ran out of output tokens', false), { usage: spent })
     const text = res.content.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('')
-    return { text, promptTokens: res.usage.input_tokens, completionTokens: res.usage.output_tokens }
+    return { text, ...spent }
   }
 
   return {

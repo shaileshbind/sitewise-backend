@@ -3,7 +3,7 @@ import { NextRequest } from 'next/server'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { OPTIONS, POST } from '@/app/api/v1/search/route'
-import { clearChatProviders, registerChatProvider, type ChatProvider, type ChatRequest } from '@/rag/ai/chat'
+import { ChatError, clearChatProviders, registerChatProvider, type ChatProvider, type ChatRequest } from '@/rag/ai/chat'
 import { createFakeEmbedder } from '@/rag/ai/fake'
 import { clearEmbeddingProviders, registerEmbeddingProvider } from '@/rag/ai/registry'
 import { setAllowedOrigins, updateWebsiteDetails } from '@/rag/websites/service'
@@ -63,6 +63,7 @@ let bSecret: string
 let aPublishable: string
 let aPublishableId: string
 let aSecretId: string
+let aClientId: string
 
 async function addDoc(projectId: string, url: string, title: string, body: string) {
   await withProjectTx(projectCtx(projectId), async (db) => {
@@ -118,6 +119,7 @@ beforeEach(async () => {
   B = b.website.projectId
   aSecret = a.credential.token
   aSecretId = a.credential.credential.id
+  aClientId = a.website.clientId
   bSecret = b.credential.token
   const pk = await withPlatformTx(adminCtx(), (db) => issueCredential(db, { projectId: A, kind: 'publishable' }))
   aPublishable = pk.token
@@ -299,15 +301,48 @@ describe('request limits', () => {
   })
 
   it('one client using up its daily share of answers leaves the others theirs', async () => {
-    process.env.AI_CHAT_RPD = '4' // per-client share defaults to half: 2
+    process.env.AI_CHAT_RPD = '20' // per-client share defaults to a tenth: 2
     for (let i = 0; i < 2; i++) expect((await search(aSecret, 'How long does standard shipping take?')).status).toBe(200)
     expect((await search(aSecret, 'How long does standard shipping take?')).body.error?.code).toBe('provider_unavailable')
     expect((await search(bSecret, 'How long does standard shipping take?')).status).toBe(200)
   })
 
+  it("a client's websites draw on one daily share, so more public keys don't mean more answers", async () => {
+    const sibling = await createWebsite(adminCtx(), aClientId, { name: 'Acme outlet', websiteUrl: 'https://outlet.acme.example' }, publicResolver)
+    await rawAs({ scope: 'platform' }, `UPDATE rag_crawl_jobs SET state = 'cancelled', dispatch_requested_at = NULL`)
+    await addDoc(sibling.website.projectId, 'https://outlet.acme.example/shipping', 'Outlet shipping', '## Shipping\n\nOutlet standard shipping takes 5 business days.')
+    await drain(queue, { queue } as never)
+    process.env.AI_CHAT_RPD = '20'
+    for (let i = 0; i < 2; i++) expect((await search(aSecret, 'How long does standard shipping take?')).status).toBe(200)
+    expect((await search(sibling.credential.token, 'How long does standard shipping take?')).body.error?.code).toBe('provider_unavailable')
+  })
+
+  it('a refused or cut-off answer fails the search but its billed tokens are recorded and metered', async () => {
+    const refusing: ChatProvider = {
+      provider: 'bedrock',
+      model: 'fake-chat',
+      generate: async () => {
+        throw Object.assign(new ChatError('generation provider ran out of output tokens', false), { usage: { promptTokens: 300, completionTokens: 2000 } })
+      },
+    }
+    registerChatProvider('bedrock', () => refusing)
+    const r = await search(aSecret, 'How long does standard shipping take?')
+    expect(r.body.error?.code).toBe('provider_unavailable')
+    const rows = await rawAs<{ input_tokens: number; output_tokens: number }>(
+      { scope: 'platform' },
+      `SELECT input_tokens, output_tokens FROM rag_usage_events WHERE project_id = $1 AND kind = 'generate'`,
+      [A],
+    )
+    expect(rows).toEqual([{ input_tokens: 300, output_tokens: 2000 }])
+    const [counter] = await rawAs<{ requests: number; tokens: string }>({ scope: 'platform' }, 'SELECT requests, tokens::text FROM rag_usage_counters WHERE project_id = $1', [A])
+    // Not counted as a search (it failed), but the tokens are.
+    expect(counter!.requests).toBe(0)
+    expect(Number(counter!.tokens)).toBeGreaterThanOrEqual(2300)
+  })
+
   it('search queries can use only part of the embedding budget, per client and in total', async () => {
     // Queries may use half of the 20 daily embedding requests (10) in total, and 6 per client.
-    Object.assign(process.env, { AI_EMBED_RPD: '20', AI_QUERY_PROJECT_RPD: '6', AI_CHAT_RPM: '100' })
+    Object.assign(process.env, { AI_EMBED_RPD: '20', AI_QUERY_CLIENT_RPD: '6', AI_CHAT_RPM: '100' })
     try {
       for (let i = 0; i < 6; i++) expect((await search(aSecret, 'How long does standard shipping take?')).status).toBe(200)
       expect((await search(aSecret, 'How long does standard shipping take?')).body.error?.code).toBe('provider_unavailable')
@@ -316,7 +351,7 @@ describe('request limits', () => {
       expect((await search(bSecret, 'How long does standard shipping take?')).body.error?.code).toBe('provider_unavailable')
     } finally {
       delete process.env.AI_EMBED_RPD
-      delete process.env.AI_QUERY_PROJECT_RPD
+      delete process.env.AI_QUERY_CLIENT_RPD
       delete process.env.AI_CHAT_RPM
     }
   })
