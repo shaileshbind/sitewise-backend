@@ -2,8 +2,19 @@ import { getCoreEnv } from '../rag/config/env'
 import { handleCmsSyncPage, handleCmsSyncRecord } from '../rag/cms/worker'
 import { handleCrawlPage, handleCrawlPlan, type CrawlerDeps } from '../rag/crawler/worker'
 import { handleDocIndex, handleReembed } from '../rag/indexing/worker'
+import { handlePageRefresh } from '../rag/sync/refresh'
+import { handleDomainVerify } from '../rag/verification/service'
 import { getPool } from '../rag/db/pool'
-import { dispatchPending, recoverStuckWork, runHardDeletes, runPrune, runRetention, scheduleCmsReconciles, scheduleRecrawls } from '../rag/jobs/maintenance'
+import {
+  dispatchPending,
+  recoverStuckWork,
+  runHardDeletes,
+  runPrune,
+  runRetention,
+  scheduleCmsReconciles,
+  scheduleRecrawls,
+  scheduleVerificationChecks,
+} from '../rag/jobs/maintenance'
 import { createBoss, pgBossQueue } from '../rag/jobs/pgBossQueue'
 import type { JobPayloads } from '../rag/jobs/queue'
 import { log } from '../rag/logging/logger'
@@ -12,8 +23,8 @@ import { checkReadiness } from '../rag/ops/readiness'
 /**
  * Background worker: `npm run worker`. Runs separately from the web server (long crawls, no request time limits).
  *
- * - crawl.plan / crawl.page and cms.sync-record / cms.sync-page from pg-boss, with per-project fairness
- *   (groupConcurrency) and a global cap.
+ * - crawl.plan / crawl.page, page.refresh (site webhooks), domain.verify and cms.sync-record / cms.sync-page from
+ *   pg-boss, with per-project fairness (groupConcurrency) and a global cap.
  * - A dispatcher loop that turns database requests (transactional outbox) into queued work.
  * - Scheduled maintenance: hard deletes, scheduled recrawls, stuck-task recovery, rate-limit pruning.
  */
@@ -53,6 +64,15 @@ async function main(): Promise<void> {
     if (job) await handleCmsSyncPage(job.data, deps)
   })
 
+  // A single URL from a site webhook; politeness is shared with crawls through the per-host limit.
+  await boss.work<JobPayloads['page.refresh']>('page.refresh', { batchSize: 1, localConcurrency: 4, groupConcurrency: PER_PROJECT_CONCURRENCY }, async ([job]) => {
+    if (job) await handlePageRefresh(job.data, deps)
+  })
+  // Ownership checks: DNS lookups and two small fetches each.
+  await boss.work<JobPayloads['domain.verify']>('domain.verify', { batchSize: 1, localConcurrency: 4, groupConcurrency: 1 }, async ([job]) => {
+    if (job) await handleDomainVerify(job.data)
+  })
+
   // Embedding calls share the platform-wide provider budget (rag/ai/budget.ts); per-project fairness as above.
   await boss.work<JobPayloads['doc.index']>('doc.index', { batchSize: 1, localConcurrency: 4, groupConcurrency: PER_PROJECT_CONCURRENCY }, async ([job]) => {
     if (job) await handleDocIndex(job.data, deps)
@@ -68,6 +88,7 @@ async function main(): Promise<void> {
     ['maint.prune', '7 * * * *', runPrune],
     ['maint.cms-reconcile', '20 * * * *', () => scheduleCmsReconciles()],
     ['maint.retention', '40 3 * * *', runRetention],
+    ['maint.verify-domains', '25 * * * *', scheduleVerificationChecks],
   ]
   for (const [name, cron, fn] of maintenance) {
     await boss.schedule(name, cron, {}, { singletonKey: name })

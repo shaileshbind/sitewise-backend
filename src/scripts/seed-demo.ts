@@ -8,8 +8,10 @@ import { getPlanByCode } from '../rag/db/repositories/plans'
 import { insertWebsite } from '../rag/db/repositories/websites'
 import { ensureWebsiteSource } from '../rag/db/repositories/crawl'
 import { upsertWebsiteDocument } from '../rag/db/repositories/documents'
+import { insertOverride } from '../rag/db/repositories/verifications'
 import { withPlatformTx, withProjectTx } from '../rag/db/tx'
 import { createAdminContext, createProjectContext, type AdminContext } from '../rag/tenancy/context'
+import { generateVerificationToken } from '../rag/verification/coverage'
 
 /**
  * Two demo clients with realistic pages, for trying the dashboard locally: Northwind Outdoor with two websites (its
@@ -139,6 +141,10 @@ async function seedSite(admin: AdminContext, clientId: string, demo: DemoSite): 
     const website = await insertWebsite(db, { clientId, name: demo.name, websiteUrl: demo.site, websiteHost: host, allowedOrigins: [demo.origin], quotaMonthlyRequests: 500 })
     await ensureWebsiteSource(db, website.projectId)
     await audit(db, { action: 'website.create', targetType: 'website', targetId: website.projectId, projectId: website.projectId, details: { clientId, name: demo.name, seeded: true } })
+    // Reserved .example domains can't hold a verification record: the demo websites are vouched for by override.
+    const reason = 'Demo website on a reserved .example domain (seed:demo)'
+    await insertOverride(db, website.projectId, { host, token: generateVerificationToken(), reason, createdBy: 'system:seed-demo' })
+    await audit(db, { action: 'verification.override', targetType: 'website', targetId: website.projectId, projectId: website.projectId, details: { host, reason } })
     const secret = await issueCredential(db, { projectId: website.projectId, kind: 'secret', label: 'Demo secret key' })
     const publishable = await issueCredential(db, { projectId: website.projectId, kind: 'publishable', label: 'Demo widget key' })
     return { projectId: website.projectId, keys: { secret: secret.token, publishable: publishable.token } }

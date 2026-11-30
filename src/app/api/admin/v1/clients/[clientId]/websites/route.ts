@@ -20,15 +20,15 @@ export const GET = adminRoute<Params>('clients.websites', async ({ params, admin
 export const POST = adminRoute<Params>('websites.create', async ({ req, params, admin, requestId }) => {
   const { clientId } = parseParams(clientIdParam, params)
   const input = await readJson(req, createWebsiteSchema, 64 * 1024)
-  const { website, credential, crawl } = await createWebsite(admin, clientId, input)
+  const { website, credential, verification } = await createWebsite(admin, clientId, input)
   return jsonResponse(
     {
       website,
       credential: credential.credential,
       // Shown once. Only its hash is stored; it cannot be retrieved again.
       secret: credential.token,
-      // The first crawl is queued and starts as soon as the worker picks it up.
-      crawl,
+      // What to install on the site to prove ownership; the first crawl starts once it is verified.
+      verification,
     },
     { status: 201, requestId },
   )

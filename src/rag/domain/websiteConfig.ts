@@ -29,8 +29,18 @@ export const indexingConfigSchema = z
     excludePatterns: z.array(z.string().max(2048)).max(100).optional(),
     /** Markdown versions kept per page (the live and current ones always stay). Default 10. */
     markdownVersionsKept: z.number().int().min(1).max(50).optional(),
+    /** Extra sitemaps to read at the start of each crawl, inside the website's scope (set by setCrawlRules). */
+    sitemapUrls: z.array(z.string().max(2048)).max(10).optional(),
+    /** Exact subdomains crawled with the site, each covered by a verification (set by setCrawlRules). */
+    allowedSubdomains: z.array(z.string().max(253)).max(20).optional(),
   })
   .strict()
+
+/**
+ * indexing_config keys with their own endpoint, which validates them and has side effects (removing pages, adding
+ * verification records). A general settings update keeps them as they are.
+ */
+export const RULE_KEYS = ['excludePatterns', 'sitemapUrls', 'allowedSubdomains'] as const
 
 export const retrievalConfigSchema = z
   .object({

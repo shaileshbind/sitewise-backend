@@ -1,4 +1,5 @@
 import { aiConfigSchema, indexingConfigSchema, retrievalConfigSchema, type AiConfig, type IndexingConfig, type RetrievalConfig } from '../../domain/websiteConfig'
+import { coverage, type CoveringRecord } from '../../verification/coverage'
 import { ensureClientScope, type PlatformDb, type ProjectDb } from '../tx'
 import type { ClientStatus } from './clients'
 
@@ -9,6 +10,12 @@ import type { ClientStatus } from './clients'
  */
 
 export type WebsiteStatus = 'active' | 'inactive' | 'pending_deletion'
+
+/**
+ * Domain verification (PLAN_V2 §9): `verified` when verified records cover the website's whole scope; crawls and
+ * page refreshes need it. `failed` when a record failed its re-checks and nothing else covers the scope.
+ */
+export type WebsiteVerification = { status: 'verified' | 'unverified' | 'failed'; verified: boolean; missing: string[] }
 
 export type Website = {
   projectId: string
@@ -35,6 +42,7 @@ export type Website = {
   activeEmbeddingSpace: number
   reembedTargetSpace: number | null
   logRetentionDays: number
+  verification: WebsiteVerification
   deletedWithClient: boolean
   deletedAt: string | null
   hardDeleteAfter: string | null
@@ -66,6 +74,8 @@ type WebsiteRow = {
   active_embedding_space: number
   reembed_target_space: number | null
   log_retention_days: number
+  verified_records: CoveringRecord[]
+  verification_failed: boolean
   deleted_with_client: boolean
   deleted_at: Date | null
   hard_delete_after: Date | null
@@ -78,12 +88,17 @@ const COLUMNS = `w.project_id, w.client_id, c.name AS client_name, c.status AS c
   w.website_url, w.website_host, w.include_subdomains, w.status, w.allowed_origins, w.ai_config, w.indexing_config, w.retrieval_config,
   w.quota_monthly_requests, w.quota_monthly_tokens::text, w.quota_soft_pct, w.store_answers, (w.byo_ai_key_enc IS NOT NULL) AS has_own_ai_key,
   w.active_embedding_space, w.reembed_target_space, w.log_retention_days, w.deleted_with_client, w.deleted_at, w.hard_delete_after,
-  w.created_at, w.updated_at`
+  w.created_at, w.updated_at,
+  (SELECT coalesce(json_agg(json_build_object('host', v.host, 'method', v.method, 'coversSubdomains', v.covers_subdomains, 'matchedRecord', v.matched_record)), '[]')
+     FROM rag_domain_verifications v WHERE v.project_id = w.project_id AND v.status = 'verified') AS verified_records,
+  EXISTS (SELECT 1 FROM rag_domain_verifications v WHERE v.project_id = w.project_id AND v.status = 'failed') AS verification_failed`
 
 /** SELECT of website rows from `source` (a table or a CTE named in the statement), with the owning client. */
 const selectFrom = (source: string) => `SELECT ${COLUMNS} FROM ${source} w LEFT JOIN rag_clients c ON c.client_id = w.client_id`
 
 function toWebsite(r: WebsiteRow): Website {
+  const indexingConfig = indexingConfigSchema.parse(r.indexing_config)
+  const cov = coverage({ websiteHost: r.website_host, includeSubdomains: r.include_subdomains, indexingConfig }, r.verified_records)
   return {
     projectId: r.project_id,
     clientId: r.client_id,
@@ -98,7 +113,7 @@ function toWebsite(r: WebsiteRow): Website {
     status: r.status,
     allowedOrigins: r.allowed_origins,
     aiConfig: aiConfigSchema.parse(r.ai_config),
-    indexingConfig: indexingConfigSchema.parse(r.indexing_config),
+    indexingConfig,
     retrievalConfig: retrievalConfigSchema.parse(r.retrieval_config),
     quotaMonthlyRequests: r.quota_monthly_requests,
     quotaMonthlyTokens: r.quota_monthly_tokens === null ? null : Number(r.quota_monthly_tokens),
@@ -108,6 +123,7 @@ function toWebsite(r: WebsiteRow): Website {
     activeEmbeddingSpace: r.active_embedding_space,
     reembedTargetSpace: r.reembed_target_space,
     logRetentionDays: r.log_retention_days,
+    verification: { status: cov.verified ? 'verified' : r.verification_failed ? 'failed' : 'unverified', verified: cov.verified, missing: cov.missing },
     deletedWithClient: r.deleted_with_client,
     deletedAt: r.deleted_at?.toISOString() ?? null,
     hardDeleteAfter: r.hard_delete_after?.toISOString() ?? null,
@@ -121,6 +137,9 @@ export const canServe = (w: Pick<Website, 'status' | 'clientStatus'>) => w.statu
 
 /** Whether crawling and indexing may run: an active website of an active or not-yet-live (pending) client. */
 export const canIndex = (w: Pick<Website, 'status' | 'clientStatus'>) => w.status === 'active' && (w.clientStatus === 'active' || w.clientStatus === 'pending')
+
+/** Whether crawls and page refreshes may run: indexing is allowed and the domain is verified (ADR-036). */
+export const canCrawl = (w: Pick<Website, 'status' | 'clientStatus' | 'verification'>) => canIndex(w) && w.verification.verified
 
 /** Whether the website or its client is scheduled for deletion (crawls are cancelled, not paused). */
 export const isBeingDeleted = (w: Pick<Website, 'status' | 'clientStatus'>) => w.status === 'pending_deletion' || w.clientStatus === 'pending_deletion'
@@ -315,6 +334,8 @@ export async function listWebsitesDueForHardDelete(db: PlatformDb, limit: number
  * rag_audit_logs is deliberately absent: the deletion record must survive (ADR-013).
  */
 export const PROJECT_TABLES_DELETE_ORDER = [
+  'rag_page_refresh_requests',
+  'rag_domain_verifications',
   'rag_webhook_nonces',
   'rag_cms_sync_requests',
   'rag_cms_sync_runs',

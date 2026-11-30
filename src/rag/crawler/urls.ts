@@ -43,20 +43,37 @@ export function normalizeCrawlUrl(raw: string, base?: string): string | null {
   return out.length > MAX_URL_LENGTH ? null : out
 }
 
-export type HostScope = { host: string; includeSubdomains: boolean }
+export type HostScope = { host: string; includeSubdomains: boolean; allowedHosts?: readonly string[] }
 
 const stripWww = (h: string) => (h.startsWith('www.') ? h.slice(4) : h)
 
 /**
  * Whether a host belongs to the client's site. The `www.` and bare forms of the site host are always the same site;
- * other subdomains only when the client opted in. Nothing else, ever: this is what keeps one client's crawl off
- * another client's domain.
+ * other subdomains only when the website opted in to all of them, or names them as allowed subdomains. Nothing else,
+ * ever: this is what keeps one client's crawl off another client's domain.
  */
 export function inHostScope(hostname: string, scope: HostScope): boolean {
   const host = hostname.toLowerCase().replace(/\.$/, '')
   const site = stripWww(scope.host.toLowerCase())
   if (stripWww(host) === site) return true
+  if (scope.allowedHosts?.some((a) => stripWww(a) === stripWww(host))) return true
   return scope.includeSubdomains && host.endsWith(`.${site}`)
+}
+
+/** A website's crawl scope from its settings. */
+export function websiteScope(w: { websiteHost: string; includeSubdomains: boolean; indexingConfig: { allowedSubdomains?: readonly string[] } }): HostScope {
+  return { host: w.websiteHost, includeSubdomains: w.includeSubdomains, allowedHosts: w.indexingConfig.allowedSubdomains ?? [] }
+}
+
+/**
+ * An allowed subdomain (PLAN_V2 §10): an exact host below the site's host, e.g. `docs.example.com` for
+ * `example.com`. Returns the canonical lower-case host, or null.
+ */
+export function normalizeAllowedSubdomain(raw: string, siteHost: string): string | null {
+  const host = raw.trim().toLowerCase().replace(/\.$/, '')
+  if (!/^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$/.test(host)) return null
+  const site = stripWww(siteHost.toLowerCase())
+  return host.endsWith(`.${site}`) && stripWww(host) !== site ? host : null
 }
 
 export function inScope(url: string, scope: HostScope): boolean {

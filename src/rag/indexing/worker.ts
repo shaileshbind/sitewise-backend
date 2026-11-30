@@ -1,4 +1,4 @@
-import { reserveEmbedBudget } from '../ai/budget'
+import { reserveEmbedBudget, reserveIndexShare } from '../ai/budget'
 import { EmbeddingError, toVectorLiteral, type EmbeddingProvider } from '../ai/embeddings'
 import { embeddingProviderFor, ProviderUnavailableError, type SpaceInfo } from '../ai/registry'
 import { chunkDocument } from '../chunking/chunker'
@@ -82,8 +82,11 @@ function batchesOf(chunks: ChunkToEmbed[], provider: EmbeddingProvider): ChunkTo
 
 type EmbedOutcome = { done: true } | { done: false; retryAfterSeconds: number }
 
-/** Embeds up to `maxBatches` batches of missing vectors (for one document, or the whole project when null). */
-async function embedMissing(ctx: ProjectContext, space: SpaceInfo, documentId: string | null, maxBatches: number): Promise<EmbedOutcome> {
+/**
+ * Embeds up to `maxBatches` batches of missing vectors (for one document, or the whole project when null). With a
+ * client ID, each request also counts against that client's daily indexing share.
+ */
+async function embedMissing(ctx: ProjectContext, space: SpaceInfo, documentId: string | null, maxBatches: number, clientId: string | null): Promise<EmbedOutcome> {
   const provider = embeddingProviderFor(space)
   await withProjectTx(ctx, (db) => reuseVectorsByHash(db, space, documentId))
   for (let b = 0; b < maxBatches; b++) {
@@ -91,6 +94,10 @@ async function embedMissing(ctx: ProjectContext, space: SpaceInfo, documentId: s
     if (missing.length === 0) return { done: true }
     const batch = batchesOf(missing, provider)[0]!
     const tokens = batch.reduce((s, c) => s + c.tokens, 0)
+    if (clientId) {
+      const share = await reserveIndexShare(clientId)
+      if (!share.ok) return { done: false, retryAfterSeconds: share.retryAfterSeconds }
+    }
     const budget = await reserveEmbedBudget(tokens)
     if (!budget.ok) return { done: false, retryAfterSeconds: budget.retryAfterSeconds }
     const vectors = await provider.embedDocuments(batch.map((c) => ({ text: c.text })))
@@ -144,7 +151,7 @@ export async function handleDocIndex(data: JobPayloads['doc.index'], deps: Index
 
     // 2. Embed what is missing, per space.
     for (const space of spaces) {
-      const r = await embedMissing(ctx, space, doc.id, deps.batchesPerTask ?? BATCHES_PER_TASK)
+      const r = await embedMissing(ctx, space, doc.id, deps.batchesPerTask ?? BATCHES_PER_TASK, client.clientId)
       if (!r.done) {
         // Budget exhausted or more batches to go: continue later, keeping the claim so nobody else picks it up.
         await deps.queue.send('doc.index', data, { singletonKey: `index:${doc.id}:${Date.now()}`, groupId: data.projectId, startAfterSeconds: r.retryAfterSeconds })
@@ -187,7 +194,7 @@ export async function handleReembed(data: JobPayloads['embed.reembed'], deps: In
   })
   if (!target) return 'skipped'
   try {
-    const r = await embedMissing(ctx, target, null, deps.batchesPerTask ?? BATCHES_PER_TASK)
+    const r = await embedMissing(ctx, target, null, deps.batchesPerTask ?? BATCHES_PER_TASK, null)
     if (!r.done) return 'progress'
   } catch (err) {
     if (err instanceof ProviderUnavailableError) return 'skipped'

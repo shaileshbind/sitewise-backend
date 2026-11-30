@@ -16,6 +16,7 @@ import { getOwnWebsite, PROJECT_TABLES_DELETE_ORDER } from '@/rag/db/repositorie
 import { RAG_SCHEMA_STEPS } from '@/rag/db/schema'
 import { ensureClientScope, withPlatformTx, withProjectTx } from '@/rag/db/tx'
 import { resolveCredential } from '@/rag/tenancy/resolveCredential'
+import { overrideVerification } from '@/rag/verification/service'
 import { createWebsite, softDeleteWebsite, updateWebsiteDetails } from '@/rag/websites/service'
 
 import { adminCtx, meta, projectCtx, publicResolver, rawAs, resetSchema, seedClient, seedWebsite, systemCtx } from './helpers'
@@ -95,8 +96,11 @@ describe('client status', () => {
 
   it('a pending client can be crawled and tried, but serves no searches until activated', async () => {
     const clientId = await createClientAccount(adminCtx(), { name: 'Newco', planId: await planId('growth') }).then((c) => c.clientId)
-    const { website, credential, crawl } = await createWebsite(adminCtx(), clientId, { name: 'Newco site', websiteUrl: 'https://newco.example' }, publicResolver)
-    expect(crawl.state).toBe('queued')
+    const { website, credential, verification } = await createWebsite(adminCtx(), clientId, { name: 'Newco site', websiteUrl: 'https://newco.example' }, publicResolver)
+    // The first crawl waits for proof of domain ownership (ADR-036); an override starts it.
+    expect(verification.verified).toBe(false)
+    const { crawl } = await overrideVerification(adminCtx(), website.projectId, 'Newco signed the onboarding form')
+    expect(crawl?.state).toBe('queued')
     expect(await auth(credential.token)).toEqual({ ok: false, reason: 'client_inactive' })
 
     await changeClientStatus(adminCtx(), clientId, 'active')
@@ -108,6 +112,7 @@ describe('client status', () => {
   it('suspending needs a reason, stops search at once and pauses crawls', async () => {
     const clientId = await seedClient('Badco')
     const site = await seedWebsite('Badco site', 'https://badco.example', clientId)
+    await overrideVerification(adminCtx(), site.projectId, 'Badco owns this domain (contract)')
     expect((await auth(site.secret)).ok).toBe(true)
 
     await expect(changeClientStatus(adminCtx(), clientId, 'suspended')).rejects.toMatchObject({ code: 'invalid_request' })
@@ -205,6 +210,7 @@ describe('plan limits', () => {
   it("caps a crawl's pages at the plan's limit", async () => {
     const clientId = await seedClient('Capco', { overrides: { maxPagesPerWebsite: 3 } })
     const site = await seedWebsite('Cap site', 'https://cap.example', clientId)
+    await overrideVerification(adminCtx(), site.projectId, 'Capco owns this domain (contract)')
     const jobs = await rawAs<{ max_pages: number }>({ scope: 'platform' }, 'SELECT max_pages FROM rag_crawl_jobs WHERE project_id = $1', [site.projectId])
     expect(jobs).toEqual([{ max_pages: 3 }])
   })

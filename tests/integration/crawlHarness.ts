@@ -4,9 +4,12 @@ import type { AddressInfo } from 'node:net'
 import { handleCmsSyncPage, handleCmsSyncRecord } from '@/rag/cms/worker'
 import { handleCrawlPage, handleCrawlPlan, type CrawlerDeps } from '@/rag/crawler/worker'
 import { handleDocIndex, handleReembed } from '@/rag/indexing/worker'
+import { handlePageRefresh } from '@/rag/sync/refresh'
+import { handleDomainVerify, type VerifyDeps } from '@/rag/verification/service'
 import { startCrawl } from '@/rag/crawler/service'
 import { insertWebsite } from '@/rag/db/repositories/websites'
 import { ensureWebsiteSource, type CrawlKind } from '@/rag/db/repositories/crawl'
+import { insertOverride } from '@/rag/db/repositories/verifications'
 import { withPlatformTx } from '@/rag/db/tx'
 import { checkIp } from '@/rag/net/ipPolicy'
 import { dispatchPending } from '@/rag/jobs/maintenance'
@@ -26,7 +29,7 @@ export class MemoryQueue implements JobQueue {
 }
 
 /** Runs dispatcher + handlers until there is nothing left to do (or `maxSteps`). */
-export async function drain(queue: MemoryQueue, deps: CrawlerDeps, opts: { maxSteps?: number; stopAfterPages?: number } = {}): Promise<number> {
+export async function drain(queue: MemoryQueue, deps: CrawlerDeps & { verify?: VerifyDeps }, opts: { maxSteps?: number; stopAfterPages?: number } = {}): Promise<number> {
   let steps = 0
   let pages = 0
   for (;;) {
@@ -41,6 +44,8 @@ export async function drain(queue: MemoryQueue, deps: CrawlerDeps, opts: { maxSt
     else if (job.name === 'cms.sync-page') await handleCmsSyncPage(job.data as JobPayloads['cms.sync-page'], deps)
     else if (job.name === 'doc.index') await handleDocIndex(job.data as JobPayloads['doc.index'], deps)
     else if (job.name === 'embed.reembed') await handleReembed(job.data as JobPayloads['embed.reembed'], deps)
+    else if (job.name === 'page.refresh') await handlePageRefresh(job.data as JobPayloads['page.refresh'], deps)
+    else if (job.name === 'domain.verify') await handleDomainVerify(job.data as JobPayloads['domain.verify'], deps.verify ?? { resolveTxt: async () => [], resolver: deps.resolver, checkAddress: deps.checkAddress, allowedPorts: deps.allowedPorts })
     else {
       await handleCrawlPage(job.data as JobPayloads['crawl.page'], deps)
       pages++
@@ -176,6 +181,8 @@ export async function createFixtureClient(name: string, websiteUrl: string, clie
     const url = new URL(websiteUrl)
     const client = await insertWebsite(db, { clientId: owner, name, websiteUrl, websiteHost: url.hostname, indexingConfig: { missThreshold: 2 } })
     await ensureWebsiteSource(db, client.projectId)
+    // Fixture sites are ours: an override, as v1 websites got in the v2-sync migration, so crawls are allowed.
+    await insertOverride(db, client.projectId, { host: url.hostname, token: 'fixturetokenaaaaaaaaaaaaaaaaaaaa', reason: 'Test fixture website', createdBy: 'system:test' })
     return client.projectId
   })
 }

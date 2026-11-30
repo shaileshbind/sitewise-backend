@@ -96,19 +96,21 @@ describe('two-step delete', () => {
     expect(purged).toEqual([
       {
         projectId: client.projectId,
-        // The initial crawl job was queued at creation (and cancelled by the delete).
+        // No crawl yet (the domain was never verified); its pending verification goes with it.
         deleted: {
+          rag_page_refresh_requests: 0,
+          rag_domain_verifications: 1,
           rag_chunk_vectors_s1: 0,
           rag_chunk_vectors_s2: 0,
           rag_webhook_nonces: 0,
           rag_cms_sync_requests: 0,
           rag_cms_sync_runs: 0,
           rag_crawl_urls: 0,
-          rag_crawl_jobs: 1,
+          rag_crawl_jobs: 0,
           rag_document_chunks: 0,
           rag_document_versions: 0,
           rag_documents: 0,
-          rag_content_sources: 1,
+          rag_content_sources: 0,
           rag_search_logs: 0,
           rag_usage_counters: 0,
           rag_usage_events: 0,

@@ -6,6 +6,7 @@ import { SEARCH_DOWN, SEARCH_UP } from './searchSchema'
 import { V2_CLIENTS_DOWN, V2_CLIENTS_UP } from './v2ClientsSchema'
 import { V2_MARKDOWN_DOWN, V2_MARKDOWN_UP } from './v2MarkdownSchema'
 import { BEDROCK_DOWN, BEDROCK_UP } from './bedrockSchema'
+import { V2_SYNC_DOWN, V2_SYNC_UP } from './v2SyncSchema'
 
 /** rag_* schema steps in migration order (the Payload migrations apply the same SQL). Used by tests to build a fresh schema. */
 export const RAG_SCHEMA_STEPS: { name: string; up: string; down: string }[] = [
@@ -17,4 +18,5 @@ export const RAG_SCHEMA_STEPS: { name: string; up: string; down: string }[] = [
   { name: 'v2-clients', up: V2_CLIENTS_UP, down: V2_CLIENTS_DOWN },
   { name: 'v2-markdown', up: V2_MARKDOWN_UP, down: V2_MARKDOWN_DOWN },
   { name: 'bedrock', up: BEDROCK_UP, down: BEDROCK_DOWN },
+  { name: 'v2-sync', up: V2_SYNC_UP, down: V2_SYNC_DOWN },
 ]

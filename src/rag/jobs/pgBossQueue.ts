@@ -9,11 +9,20 @@ import type { JobName, JobQueue, SendOptions } from './queue'
  *   duplicates are harmless; per-project fairness comes from pg-boss groups (`groupConcurrency`).
  * - crawl.plan: exclusive queue keyed by crawl job, so a job is never planned twice at once.
  * - cms.sync-record / cms.sync-page: standard queues; a record re-read is idempotent, run progress is row-locked.
+ * - domain.verify / page.refresh: standard queues; a check or a single-page refresh is idempotent.
  * Unexpected handler errors are retried with backoff; after the limit the job lands in the dead-letter queue.
  */
 
 export const DEAD_LETTER_QUEUE = 'rag.dead-letter'
-export const MAINTENANCE_QUEUES = ['maint.hard-delete', 'maint.prune', 'maint.schedule-recrawls', 'maint.recover', 'maint.cms-reconcile', 'maint.retention'] as const
+export const MAINTENANCE_QUEUES = [
+  'maint.hard-delete',
+  'maint.prune',
+  'maint.schedule-recrawls',
+  'maint.recover',
+  'maint.cms-reconcile',
+  'maint.retention',
+  'maint.verify-domains',
+] as const
 
 export const QUEUE_CONFIG: Record<JobName, { policy: 'standard' | 'exclusive'; retryLimit: number; expireInSeconds: number }> = {
   'crawl.plan': { policy: 'exclusive', retryLimit: 3, expireInSeconds: 600 },
@@ -22,6 +31,8 @@ export const QUEUE_CONFIG: Record<JobName, { policy: 'standard' | 'exclusive'; r
   'cms.sync-page': { policy: 'standard', retryLimit: 3, expireInSeconds: 300 },
   'doc.index': { policy: 'standard', retryLimit: 2, expireInSeconds: 600 },
   'embed.reembed': { policy: 'exclusive', retryLimit: 2, expireInSeconds: 900 },
+  'domain.verify': { policy: 'standard', retryLimit: 2, expireInSeconds: 120 },
+  'page.refresh': { policy: 'standard', retryLimit: 3, expireInSeconds: 120 },
 }
 
 export async function createBoss(connectionString: string): Promise<PgBoss> {

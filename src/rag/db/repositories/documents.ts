@@ -53,7 +53,8 @@ export type WebsitePage = {
   contentHash: Buffer
   etag: string | null
   lastModified: string | null
-  crawlJobId: string
+  /** The crawl that fetched it; null for a single-page refresh, which keeps the value a running crawl set. */
+  crawlJobId: string | null
 }
 
 /**
@@ -86,7 +87,7 @@ export async function upsertWebsiteDocument(db: ProjectDb, p: WebsitePage): Prom
        tombstoned_at = NULL,
        miss_count = 0,
        error = NULL,
-       last_seen_crawl_id = EXCLUDED.last_seen_crawl_id,
+       last_seen_crawl_id = coalesce(EXCLUDED.last_seen_crawl_id, rag_documents.last_seen_crawl_id),
        last_fetched_at = now(),
        updated_at = now()
      RETURNING id::text,
@@ -117,6 +118,20 @@ export async function markDocumentSeen(db: ProjectDb, documentId: string, crawlJ
      WHERE project_id = $1 AND id = $2`,
     [db.ctx.projectId, documentId, crawlJobId, opts.fetched],
   )
+}
+
+/** A single-page refresh got 304 Not Modified: the page is still there and unchanged. */
+export async function touchDocument(db: ProjectDb, documentId: string): Promise<void> {
+  await db.query(`UPDATE rag_documents SET miss_count = 0, last_fetched_at = now(), updated_at = now() WHERE project_id = $1 AND id = $2`, [db.ctx.projectId, documentId])
+}
+
+/** Website pages counted against the page limit (tombstoned pages excluded: they are on their way out). */
+export async function countWebsitePages(db: ProjectDb): Promise<number> {
+  const { rows } = await db.query<{ n: number }>(
+    `SELECT count(*)::int AS n FROM rag_documents WHERE project_id = $1 AND source_type = 'website' AND status <> 'tombstoned'`,
+    [db.ctx.projectId],
+  )
+  return rows[0]!.n
 }
 
 /**

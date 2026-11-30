@@ -1,10 +1,10 @@
 import { z } from 'zod'
 
 import { issueCredential, type IssuedCredential } from '../credentials/service'
-import { startCrawl, stopWebsiteCrawls } from '../crawler/service'
+import { stopWebsiteCrawls } from '../crawler/service'
+import { inHostScope, normalizeAllowedSubdomain, normalizeCrawlUrl } from '../crawler/urls'
 import { audit } from '../db/repositories/audit'
 import { getClient, type Client } from '../db/repositories/clients'
-import type { CrawlJob } from '../db/repositories/crawl'
 import {
   countLiveWebsites,
   getWebsite,
@@ -19,11 +19,12 @@ import {
 } from '../db/repositories/websites'
 import { withPlatformTx, type PlatformDb } from '../db/tx'
 import { chatModelAllowed, recrawlIntervalAllowed, type Limits } from '../domain/limits'
-import { aiConfigSchema, allowedOriginsSchema, indexingConfigSchema, retrievalConfigSchema } from '../domain/websiteConfig'
+import { aiConfigSchema, allowedOriginsSchema, indexingConfigSchema, retrievalConfigSchema, RULE_KEYS, type IndexingConfig } from '../domain/websiteConfig'
 import { ApiError } from '../http/errors'
 import { log } from '../logging/logger'
 import { systemResolver, validateWebsiteUrl, type Resolver } from '../net/websiteUrl'
 import type { AdminContext } from '../tenancy/context'
+import { syncPendingVerifications, verificationView, type VerificationView } from '../verification/service'
 
 /** Website lifecycle (PLAN_V2 §6). Platform administrators only; every change is audited. */
 
@@ -90,6 +91,27 @@ function checkAgainstLimits(limits: Limits, input: { indexingConfig?: { recrawlI
   }
 }
 
+/** Exclusion rules and crawl rules have their own endpoints (validation, side effects); refused in general settings. */
+function refuseRuleKeys(config: IndexingConfig | undefined): void {
+  const given = RULE_KEYS.filter((k) => config?.[k] !== undefined)
+  if (given.length) {
+    throw new ApiError(
+      'invalid_request',
+      'Set exclusion rules with PUT /websites/:id/exclusions and sitemaps or allowed subdomains with PUT /websites/:id/crawl-rules',
+      given.map((k) => ({ path: `indexingConfig.${k}`, message: 'not settable here' })),
+    )
+  }
+}
+
+/** A general settings update replaces indexing_config but keeps the keys other endpoints own (and the schedule). */
+function mergeIndexingConfig(before: IndexingConfig, patch: IndexingConfig | undefined): IndexingConfig | undefined {
+  if (!patch) return undefined
+  const kept = Object.fromEntries([...RULE_KEYS, 'recrawlIntervalHours' as const].filter((k) => before[k] !== undefined && patch[k] === undefined).map((k) => [k, before[k]]))
+  return { ...patch, ...kept }
+}
+
+const actorName = (admin: AdminContext) => (admin.actor.type === 'admin' ? `admin:${admin.actor.userId}` : `system:${admin.actor.job}`)
+
 async function liveClient(db: PlatformDb, clientId: string, opts: { forUpdate?: boolean } = {}): Promise<Client> {
   const client = await getClient(db, clientId, opts)
   if (!client) throw new ApiError('not_found', 'Client not found')
@@ -97,11 +119,12 @@ async function liveClient(db: PlatformDb, clientId: string, opts: { forUpdate?: 
   return client
 }
 
-export type CreatedWebsite = { website: Website; credential: IssuedCredential; crawl: CrawlJob }
+export type CreatedWebsite = { website: Website; credential: IssuedCredential; verification: VerificationView }
 
 /**
- * Adds a website to a client, within the client's website limit, with its first secret key (returned once), and
- * queues its first crawl, all in one transaction.
+ * Adds a website to a client, within the client's website limit, with its first secret key (returned once) and a
+ * pending verification for its domain, all in one transaction. The first crawl starts once the domain is verified
+ * (ADR-036).
  */
 export async function createWebsite(
   admin: AdminContext,
@@ -109,6 +132,7 @@ export async function createWebsite(
   input: z.infer<typeof createWebsiteSchema>,
   resolve: Resolver = systemResolver,
 ): Promise<CreatedWebsite> {
+  refuseRuleKeys(input.indexingConfig)
   // DNS is checked before the transaction opens, so a slow resolver never holds a database connection.
   const site = await checkWebsite(input.websiteUrl, resolve)
   return withPlatformTx(admin, async (db) => {
@@ -127,8 +151,8 @@ export async function createWebsite(
       details: { clientId, name: website.name, websiteUrl: website.websiteUrl },
     })
     const credential = await issueCredential(db, { projectId: website.projectId, kind: 'secret', label: 'Initial secret key' })
-    const crawl = await startCrawl(db, website.projectId, 'initial')
-    return { website, credential, crawl }
+    await syncPendingVerifications(db, website, actorName(admin))
+    return { website, credential, verification: await verificationView(db, website.projectId) }
   })
 }
 
@@ -144,6 +168,7 @@ export async function updateWebsiteDetails(
   patch: z.infer<typeof updateWebsiteSchema>,
   resolve: Resolver = systemResolver,
 ): Promise<Website> {
+  refuseRuleKeys(patch.indexingConfig)
   const site = patch.websiteUrl === undefined ? null : await checkWebsite(patch.websiteUrl, resolve)
   return withPlatformTx(admin, async (db) => {
     const before = await getWebsite(db, projectId, { forUpdate: true })
@@ -151,11 +176,19 @@ export async function updateWebsiteDetails(
     if (before.status === 'pending_deletion') throw new ApiError('conflict', 'Website is scheduled for deletion; restore it first')
     const client = await liveClient(db, before.clientId)
     checkAgainstLimits(client.limits, patch)
+    // Allowed subdomains must stay below the website's host.
+    if (site) {
+      const stray = (before.indexingConfig.allowedSubdomains ?? []).filter((h) => normalizeAllowedSubdomain(h, site.host) === null)
+      if (stray.length) throw new ApiError('invalid_request', `Remove the allowed subdomains that aren't below ${site.host} first: ${stray.join(', ')}`)
+    }
     const updated = await updateWebsite(db, projectId, {
       ...patch,
+      indexingConfig: mergeIndexingConfig(before.indexingConfig, patch.indexingConfig),
       ...(site ? { websiteUrl: site.url, websiteHost: site.host } : {}),
     }).catch(rethrowWebsiteTaken)
     if (!updated) throw new ApiError('not_found', 'Website not found')
+    // A new host, or crawling all subdomains, needs its own proof of ownership.
+    await syncPendingVerifications(db, updated, actorName(admin))
     await audit(db, {
       action: 'website.update',
       targetType: 'website',
@@ -179,6 +212,57 @@ export async function changeWebsiteStatus(admin: AdminContext, projectId: string
     if (status === 'inactive') await stopWebsiteCrawls(db, projectId, 'pause')
     await audit(db, { action: status === 'active' ? 'website.activate' : 'website.deactivate', targetType: 'website', targetId: projectId, projectId })
     return updated
+  })
+}
+
+export const crawlRulesSchema = z
+  .object({
+    /** Scheduled recrawl every N hours: 0 = off; otherwise at least the client's plan minimum. */
+    recrawlIntervalHours: z.number().int().min(0).max(8760).optional(),
+    sitemapUrls: z.array(z.string().trim().max(2048)).max(10).default([]),
+    allowedSubdomains: z.array(z.string().trim().max(253)).max(20).default([]),
+  })
+  .strict()
+
+/**
+ * Crawl rules (PLAN_V2 §10): the schedule, extra sitemaps (inside the website's scope) and exact allowed subdomains
+ * (below its host). A new subdomain needs its own proof of ownership unless an existing record covers it, so its
+ * pending verification is created here.
+ */
+export async function setCrawlRules(admin: AdminContext, projectId: string, input: z.infer<typeof crawlRulesSchema>): Promise<Website> {
+  return withPlatformTx(admin, async (db) => {
+    const before = await getWebsite(db, projectId, { forUpdate: true })
+    if (!before) throw new ApiError('not_found', 'Website not found')
+    if (before.status === 'pending_deletion') throw new ApiError('conflict', 'Website is scheduled for deletion; restore it first')
+    const client = await liveClient(db, before.clientId)
+    checkAgainstLimits(client.limits, { indexingConfig: { recrawlIntervalHours: input.recrawlIntervalHours } })
+
+    const problems: { path: string; message: string }[] = []
+    const subdomains = [...new Set(input.allowedSubdomains.filter(Boolean).map((h, i) => {
+      const n = normalizeAllowedSubdomain(h, before.websiteHost)
+      if (!n) problems.push({ path: `allowedSubdomains.${i}`, message: `not a subdomain of ${before.websiteHost}: ${h.slice(0, 100)}` })
+      return n ?? ''
+    }))].filter(Boolean)
+    const scope = { host: before.websiteHost, includeSubdomains: before.includeSubdomains, allowedHosts: subdomains }
+    const sitemaps = [...new Set(input.sitemapUrls.filter(Boolean).map((u, i) => {
+      const n = normalizeCrawlUrl(u)
+      if (!n || !inHostScope(new URL(n).hostname, scope)) problems.push({ path: `sitemapUrls.${i}`, message: `not a URL on this website: ${u.slice(0, 100)}` })
+      return n ?? ''
+    }))].filter(Boolean)
+    if (problems.length) throw new ApiError('invalid_request', 'Crawl rules rejected', problems)
+
+    const indexingConfig: IndexingConfig = { ...before.indexingConfig, sitemapUrls: sitemaps, allowedSubdomains: subdomains }
+    if (input.recrawlIntervalHours !== undefined) indexingConfig.recrawlIntervalHours = input.recrawlIntervalHours
+    const updated = (await updateWebsite(db, projectId, { indexingConfig }))!
+    await audit(db, {
+      action: 'website.crawl_rules',
+      targetType: 'website',
+      targetId: projectId,
+      projectId,
+      details: { recrawlIntervalHours: indexingConfig.recrawlIntervalHours ?? null, sitemapUrls: sitemaps, allowedSubdomains: subdomains },
+    })
+    await syncPendingVerifications(db, updated, actorName(admin))
+    return (await getWebsite(db, projectId))!
   })
 }
 

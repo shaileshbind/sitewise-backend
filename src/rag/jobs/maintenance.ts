@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 import { purgeDeletedWebsites } from '../websites/service'
 import { providerAvailable } from '../ai/registry'
 import { enqueueRunPages } from '../cms/worker'
@@ -8,6 +10,8 @@ import { claimRunDispatches, claimSyncRequests, insertCmsRun, pruneWebhookNonces
 import { claimDispatches, pendingUrlIds, recoverStuckUrls, requestDispatch } from '../db/repositories/crawl'
 import { pruneVersions } from '../db/repositories/documents'
 import { pruneSearchLogs } from '../db/repositories/search'
+import { claimRefreshRequests, pruneRefreshRequests } from '../db/repositories/sync'
+import { claimVerificationChecks, requestDueChecks } from '../db/repositories/verifications'
 import { withPlatformTx } from '../db/tx'
 import { pruneRateLimits } from '../http/rateLimit'
 import { log } from '../logging/logger'
@@ -51,6 +55,18 @@ export async function dispatchPending(queue: JobQueue, batch = 20): Promise<numb
     if (docs.length) {
       await queue.sendMany('doc.index', docs.map((d) => ({ data: d, opts: { singletonKey: `index:${d.documentId}:${Date.now()}`, groupId: d.projectId } })))
     }
+    // Domain verification checks ("check now" and due re-checks) and single-page refreshes from site webhooks.
+    const checks = await claimVerificationChecks(db, batch)
+    if (checks.length) {
+      await queue.sendMany('domain.verify', checks.map((c) => ({ data: c, opts: { singletonKey: `verify:${c.verificationId}:${Date.now()}`, groupId: c.projectId } })))
+    }
+    const refreshes = await claimRefreshRequests(db, 200)
+    if (refreshes.length) {
+      await queue.sendMany(
+        'page.refresh',
+        refreshes.map((r) => ({ data: r, opts: { singletonKey: `refresh:${r.projectId}:${createHash('sha256').update(r.url).digest('hex').slice(0, 32)}:${Date.now()}`, groupId: r.projectId } })),
+      )
+    }
     const { rows: reembeds } = await db.query<{ project_id: string; reembed_target_space: number }>(
       `SELECT w.project_id, w.reembed_target_space FROM rag_websites w JOIN rag_clients k ON k.client_id = w.client_id
        WHERE w.reembed_target_space = ANY($1::smallint[]) AND w.status = 'active' AND k.status IN ('active', 'pending')`,
@@ -59,8 +75,13 @@ export async function dispatchPending(queue: JobQueue, batch = 20): Promise<numb
     for (const r of reembeds) {
       await queue.send('embed.reembed', { projectId: r.project_id, spaceId: r.reembed_target_space }, { singletonKey: `reembed:${r.project_id}`, groupId: r.project_id })
     }
-    return claimed.length + runs.length + requests.length + docs.length + reembeds.length
+    return claimed.length + runs.length + requests.length + docs.length + checks.length + refreshes.length + reembeds.length
   })
+}
+
+/** Hourly: queues domain verification checks that are due (weekly re-checks, failed and new records; ADR-056). */
+export async function scheduleVerificationChecks(): Promise<number> {
+  return withPlatformTx(systemAdmin('verify-domains'), (db) => requestDueChecks(db))
 }
 
 /** Every 6 h: a reconciliation run per enabled CMS source, repairing drift that webhooks missed. */
@@ -86,6 +107,7 @@ export async function scheduleCmsReconciles(minHours = 6): Promise<number> {
 /**
  * Websites whose recrawl interval has passed get a scheduled (incremental) crawl. The interval is the website's
  * setting (default weekly, 0 = off), never shorter than its client's plan allows (a plan may have changed since).
+ * Only websites with a verified domain (startCrawl checks the full coverage).
  */
 export async function scheduleRecrawls(): Promise<number> {
   const admin = systemAdmin('schedule-recrawls')
@@ -97,6 +119,7 @@ export async function scheduleRecrawls(): Promise<number> {
          CROSS JOIN LATERAL (SELECT coalesce((c.indexing_config->>'recrawlIntervalHours')::int, 168) AS hours) cfg
        WHERE c.status = 'active' AND k.status IN ('active', 'pending')
          AND cfg.hours > 0
+         AND EXISTS (SELECT 1 FROM rag_domain_verifications v WHERE v.project_id = c.project_id AND v.status = 'verified')
          AND NOT EXISTS (SELECT 1 FROM rag_crawl_jobs j WHERE j.project_id = c.project_id AND j.state IN ('queued', 'running', 'paused'))
          AND coalesce((SELECT max(j.finished_at) FROM rag_crawl_jobs j WHERE j.project_id = c.project_id AND j.state = 'completed'), '-infinity')
              < now() - make_interval(hours => greatest(cfg.hours, coalesce(k.min_recrawl_hours, p.min_recrawl_hours)))
@@ -134,9 +157,13 @@ export async function runRetention(): Promise<number> {
   return withPlatformTx(systemAdmin('retention'), (db) => pruneSearchLogs(db))
 }
 
-/** Hourly: old webhook nonces, finished rate-limit windows, and Markdown versions beyond each website's limit. */
+/**
+ * Hourly: old webhook nonces, finished rate-limit windows, Markdown versions beyond each website's limit, and page
+ * refresh requests an inactive website left behind for a week.
+ */
 export async function runPrune(): Promise<number> {
   const nonces = await withPlatformTx(systemAdmin('prune'), (db) => pruneWebhookNonces(db, 3600))
   const versions = await withPlatformTx(systemAdmin('prune'), (db) => pruneVersions(db))
-  return (await pruneRateLimits()) + nonces + versions
+  const refreshes = await withPlatformTx(systemAdmin('prune'), (db) => pruneRefreshRequests(db))
+  return (await pruneRateLimits()) + nonces + versions + refreshes
 }

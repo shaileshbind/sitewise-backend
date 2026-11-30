@@ -173,7 +173,7 @@ describe('rotation and revocation', () => {
       [a.projectId],
     )
     // The refused use of the revoked key is on record too.
-    expect(actions.map((x) => x.action)).toEqual(['website.create', 'credential.create', 'crawl.start', 'credential.revoke', 'credential.auth_failed'])
+    expect(actions.map((x) => x.action)).toEqual(['website.create', 'credential.create', 'credential.revoke', 'credential.auth_failed'])
   })
 })
 

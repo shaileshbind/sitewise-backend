@@ -68,6 +68,7 @@ beforeEach(async () => {
 afterEach(() => {
   clearEmbeddingProviders()
   delete process.env.AI_EMBED_RPM
+  delete process.env.AI_INDEX_CLIENT_RPD
 })
 
 describe('indexing pending documents', () => {
@@ -156,6 +157,17 @@ describe('indexing pending documents', () => {
     const r1 = await handleDocIndex({ projectId: A, documentId: id }, { queue, maxAttempts: 2 })
     const r2 = await handleDocIndex({ projectId: A, documentId: id }, { queue, maxAttempts: 2 })
     expect([r1, r2]).toEqual(['waiting', 'failed'])
+  })
+
+  it("one client's daily indexing share runs out without stalling other clients", async () => {
+    process.env.AI_INDEX_CLIENT_RPD = '1'
+    await addDoc(A, '/one', 'One', bodyOf('One', 5))
+    await addDoc(A, '/two', 'Two', bodyOf('Two', 5))
+    await addDoc(B, '/bee', 'Bee', bodyOf('Bee', 5))
+    // The waiting document re-queues itself; the in-memory queue ignores its delay, so stop after a few rounds.
+    await drain(queue, { queue } as never, { maxSteps: 20 }).catch(() => {})
+    expect((await docStatus(A)).map((d) => d.status).sort()).toEqual(['indexed', 'pending'])
+    expect((await docStatus(B)).map((d) => d.status)).toEqual(['indexed'])
   })
 
   it('the provider budget pauses indexing and keeps finished batches', async () => {

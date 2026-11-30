@@ -25,13 +25,14 @@ import { consumeRateLimit } from '../http/rateLimit'
 import { backoffSeconds, type JobPayloads, type JobQueue } from '../jobs/queue'
 import { log } from '../logging/logger'
 import type { IpVerdict } from '../net/ipPolicy'
-import { createSafeFetcher, FetchBlockedError, FetchFailedError, HTML_TYPES, SITEMAP_TYPES, TEXT_TYPES, type SafeFetcher } from '../net/safeFetch'
+import { createSafeFetcher, FetchBlockedError, FetchFailedError, HTML_TYPES, SITEMAP_TYPES, type SafeFetcher } from '../net/safeFetch'
 import type { Resolver } from '../net/websiteUrl'
 import { createProjectContext, type ProjectContext } from '../tenancy/context'
-import { extractPage } from './extract'
-import { parseRobots, productToken, type RobotsRules } from './robots'
+import { VERIFICATION_PAUSE_ERROR } from '../verification/service'
+import { extractPage, type ExtractedPage } from './extract'
+import { fetchRobots, parseRobots, productToken, robotsForOrigin, type RobotsRules } from './robots'
 import { MAX_SITEMAP_FILES, MAX_SITEMAP_URLS, parseSitemap } from './sitemap'
-import { inHostScope, isExcluded, looksLikeNonHtml, normalizeCrawlUrl, type HostScope } from './urls'
+import { inHostScope, isExcluded, looksLikeNonHtml, normalizeCrawlUrl, websiteScope, type HostScope } from './urls'
 
 /**
  * Crawl job handlers (section 6). Each task is small and resumable: `crawl.plan` reads robots.txt and sitemaps and
@@ -63,9 +64,9 @@ const MIN_TEXT_CHARS = 50
 const systemContext = (projectId: string, job: string): ProjectContext =>
   createProjectContext({ projectId, actor: { type: 'system', job }, scopes: [], meta: { requestId: `job_${job}`, ip: null } })
 
-const scopeOf = (client: Website): HostScope => ({ host: client.websiteHost, includeSubdomains: client.includeSubdomains })
+const scopeOf = (client: Website): HostScope => websiteScope(client)
 
-function fetcherFor(client: Website, deps: CrawlerDeps): SafeFetcher {
+export function fetcherFor(client: Website, deps: CrawlerDeps): SafeFetcher {
   const scope = scopeOf(client)
   return createSafeFetcher({
     userAgent: getCoreEnv().CRAWLER_USER_AGENT,
@@ -102,13 +103,20 @@ function robotsFor(job: CrawlJob & { robotsTxt: string | null }, userAgent: stri
   return rules
 }
 
-/** Website or client gone inactive mid-crawl: its job pauses (data kept); if either is being deleted, it is cancelled. */
+/** Whether this crawl task may go on: the website may be indexed and its domain is verified. */
+const mayCrawl = (website: Website | null): website is Website => !!website && canIndex(website) && website.verification.verified
+
+/**
+ * Website or client gone inactive, or the domain no longer verified, mid-crawl: its job pauses (data kept); if
+ * either is being deleted, it is cancelled.
+ */
 async function stopForWebsite(db: ProjectDb, job: CrawlJob, website: Website | null): Promise<void> {
   if (!website || isBeingDeleted(website)) {
     await transitionJob(db, job.projectId, job.id, ['queued', 'running', 'paused'], 'cancelled', { finished: true, error: 'Website deleted' })
     await skipOpenUrls(db, job.projectId, job.id, 'website deleted')
   } else {
-    await transitionJob(db, job.projectId, job.id, ['queued', 'running'], 'paused', { error: 'Website or client inactive' })
+    const error = canIndex(website) ? VERIFICATION_PAUSE_ERROR : 'Website or client inactive'
+    await transitionJob(db, job.projectId, job.id, ['queued', 'running'], 'paused', { error })
   }
 }
 
@@ -120,7 +128,7 @@ export async function handleCrawlPlan(data: JobPayloads['crawl.plan'], deps: Cra
     const client = await getOwnWebsite(db)
     const job = await getCrawlJob(db, data.crawlJobId, { forUpdate: true })
     if (!job || job.state !== 'queued') return null
-    if (!client || !canIndex(client)) {
+    if (!mayCrawl(client)) {
       await stopForWebsite(db, job, client)
       return null
     }
@@ -133,22 +141,9 @@ export async function handleCrawlPlan(data: JobPayloads['crawl.plan'], deps: Cra
   const userAgent = getCoreEnv().CRAWLER_USER_AGENT
   const fetcher = fetcherFor(client, deps)
   const seed = new URL(job.seedUrl)
-  const robotsUrl = `${seed.origin}/robots.txt`
   try {
     // robots.txt first (RFC 9309): 4xx = no rules, 5xx/unreachable = stop.
-    let robotsStatus: number | null = null
-    let robotsBody: string | null = null
-    try {
-      const res = await fetcher.fetch(robotsUrl, { accept: [...TEXT_TYPES, ...HTML_TYPES] })
-      robotsStatus = res.status === 304 ? 200 : res.status
-      // An HTML "robots.txt" is a soft 404 page, not rules.
-      robotsBody = res.status === 200 && res.contentType === 'text/plain' ? res.body.toString('utf8') : ''
-      if (res.status === 200 && res.contentType !== 'text/plain') robotsStatus = 404
-    } catch (err) {
-      if (err instanceof FetchBlockedError && /outside the site scope|redirect leaves/.test(err.reason)) robotsStatus = 404
-      else robotsStatus = null
-    }
-    const rules = parseRobots(robotsUrl, robotsStatus, robotsBody, userAgent)
+    const { status: robotsStatus, body: robotsBody, rules } = await fetchRobots(fetcher, seed.origin, userAgent)
     if (robotsStatus === null || robotsStatus >= 500) {
       await withProjectTx(ctx, async (db) => {
         await saveRobots(db, job.id, { status: robotsStatus, body: null, crawlDelayMs: 0 })
@@ -162,7 +157,8 @@ export async function handleCrawlPlan(data: JobPayloads['crawl.plan'], deps: Cra
     const seeds: NewFrontierUrl[] = []
     const seedUrl = normalizeCrawlUrl(job.seedUrl)
     if (seedUrl) seeds.push({ url: seedUrl, depth: 0, discoveredFrom: 'seed' })
-    const queueSm = [...new Set([...rules.sitemaps, `${seed.origin}/sitemap.xml`].map((s) => normalizeCrawlUrl(s)).filter((s): s is string => !!s))]
+    const configured = client.indexingConfig.sitemapUrls ?? []
+    const queueSm = [...new Set([...configured, ...rules.sitemaps, `${seed.origin}/sitemap.xml`].map((s) => normalizeCrawlUrl(s)).filter((s): s is string => !!s))]
     const seenSm = new Set<string>()
     while (queueSm.length && seenSm.size < MAX_SITEMAP_FILES && seeds.length < Math.min(job.maxPages, MAX_SITEMAP_URLS)) {
       const sm = queueSm.shift()!
@@ -208,6 +204,32 @@ export async function handleCrawlPlan(data: JobPayloads['crawl.plan'], deps: Cra
 
 const sha256 = (s: string) => createHash('sha256').update(s, 'utf8').digest()
 
+/**
+ * Stores a fetched page under its document key (shared by crawls and single-page refreshes). The CMS copy of the
+ * same page wins (section 7): the crawled copy is kept but out of search.
+ */
+export async function storePage(
+  db: ProjectDb,
+  p: { key: string; page: ExtractedPage; res: { url: string; etag: string | null; lastModified: string | null }; crawlJobId: string | null },
+): Promise<{ id: string; changed: boolean }> {
+  const sourceId = await ensureWebsiteSource(db, db.ctx.projectId)
+  const saved = await upsertWebsiteDocument(db, {
+    sourceId,
+    normalizedUrl: p.key,
+    sourceUrl: p.key,
+    title: p.page.title,
+    language: p.page.language,
+    body: p.page.text,
+    metadata: { ...p.page.meta, fetchedUrl: p.res.url },
+    contentHash: sha256(`${p.page.title ?? ''}\n${p.page.text}`),
+    etag: p.res.etag,
+    lastModified: p.res.lastModified,
+    crawlJobId: p.crawlJobId,
+  })
+  await supersedeIfCmsOwned(db, saved.id, p.key)
+  return saved
+}
+
 type PageOutcome =
   | { kind: 'requeue'; delaySeconds: number; attempts: number; refund: boolean; error?: string }
   | { kind: 'finish'; status: 'done' | 'unchanged' | 'skipped' | 'failed' | 'blocked' | 'gone'; httpStatus?: number; finalUrl?: string; documentId?: string | null; error?: string; links?: string[]; depth: number }
@@ -222,7 +244,7 @@ export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: Cra
     const client = await getOwnWebsite(db)
     const job = await getCrawlJob(db, data.crawlJobId, { forUpdate: true })
     if (!job) return null
-    if (!client || !canIndex(client)) {
+    if (!mayCrawl(client)) {
       await stopForWebsite(db, job, client)
       return null
     }
@@ -248,7 +270,24 @@ export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: Cra
 
     // 3. Exclusion rules (an admin may have added one mid-crawl), then robots.txt.
     if (isExcluded(url.url, client.indexingConfig.excludePatterns)) return { kind: 'finish', status: 'skipped', error: 'excluded by rule', depth: url.depth }
-    const rules = robotsFor(job, userAgent)
+    // The seed host's rules are stored on the job; another host in scope (a subdomain) has its own robots.txt.
+    const origin = new URL(url.url).origin
+    let rules: RobotsRules
+    if (origin === new URL(job.seedUrl).origin) rules = robotsFor(job, userAgent)
+    else {
+      const fetcher = fetcherFor(client, deps)
+      try {
+        const r = await robotsForOrigin(fetcher, origin, userAgent)
+        if (r === 'unavailable') {
+          return url.attempts < maxAttempts
+            ? { kind: 'requeue', delaySeconds: backoffSeconds(url.attempts), attempts: url.attempts, refund: false, error: 'robots.txt unavailable' }
+            : { kind: 'finish', status: 'blocked', error: 'robots.txt unavailable', depth: url.depth }
+        }
+        rules = r
+      } finally {
+        await fetcher.close()
+      }
+    }
     if (!rules.isAllowed(url.url)) return { kind: 'finish', status: 'blocked', error: 'disallowed by robots.txt', depth: url.depth }
 
     // 4. Incremental: sitemap says unchanged since our last fetch → no request at all.
@@ -278,25 +317,7 @@ export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: Cra
       const key = page.canonical && inHostScope(new URL(page.canonical).hostname, scope) ? page.canonical : finalUrl
       if (isExcluded(key, client.indexingConfig.excludePatterns)) return { kind: 'finish', status: 'skipped', httpStatus: res.status, finalUrl: res.url, error: 'excluded by rule', depth: url.depth }
 
-      const documentId = await withProjectTx(ctx, async (db) => {
-        const sourceId = await ensureWebsiteSource(db, job.projectId)
-        const saved = await upsertWebsiteDocument(db, {
-          sourceId,
-          normalizedUrl: key,
-          sourceUrl: key,
-          title: page.title,
-          language: page.language,
-          body: page.text,
-          metadata: { ...page.meta, fetchedUrl: res.url },
-          contentHash: sha256(`${page.title ?? ''}\n${page.text}`),
-          etag: res.etag,
-          lastModified: res.lastModified,
-          crawlJobId: job.id,
-        })
-        // The CMS copy of the same page wins (section 7); the crawled copy is kept but out of search.
-        await supersedeIfCmsOwned(db, saved.id, key)
-        return { id: saved.id, changed: saved.changed }
-      })
+      const documentId = await withProjectTx(ctx, (db) => storePage(db, { key, page, res, crawlJobId: job.id }))
       return {
         kind: 'finish',
         status: documentId.changed ? 'done' : 'unchanged',

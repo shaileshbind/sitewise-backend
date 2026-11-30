@@ -57,6 +57,16 @@ export function projectDailyCap(raw: string | undefined, fallback: number): numb
 }
 
 /**
+ * Indexing: one client (company) may use at most AI_INDEX_CLIENT_RPD embedding requests a day (default half the
+ * platform's daily budget, PLAN_V2 §10), so one client's pages, or a flood of its site webhooks, can't stall
+ * every other client's indexing. Platform-driven re-embedding (a model change) doesn't count.
+ */
+export async function reserveIndexShare(clientId: string, budget: EmbedBudget = embedBudgetFromEnv(), env: Record<string, string | undefined> = process.env): Promise<BudgetDecision> {
+  const share = await consumeRateLimit(`client:${clientId}:embed:index:day`, projectDailyCap(env.AI_INDEX_CLIENT_RPD, Math.ceil(budget.requestsPerDay / 2)), 86_400)
+  return share.allowed ? { ok: true } : { ok: false, retryAfterSeconds: share.retryAfterSeconds, reason: 'client indexing share per day' }
+}
+
+/**
  * Search queries share the embedding budget with indexing. All queries together may use at most half of the daily
  * requests, and one client at most AI_QUERY_PROJECT_RPD (default a quarter). A flood of searches on one client's
  * public key then can't stop indexing, or every other client's search, for the rest of the day (ADR-030).

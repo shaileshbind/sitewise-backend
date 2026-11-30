@@ -10,6 +10,9 @@ export type JobPayloads = {
   'cms.sync-page': { projectId: string; runId: string; collection: string; page: number; attempt: number }
   'doc.index': { projectId: string; documentId: string }
   'embed.reembed': { projectId: string; spaceId: number }
+  'domain.verify': { projectId: string; verificationId: string }
+  /** One URL from a site webhook. The URL is re-checked against the website's own scope before anything is fetched. */
+  'page.refresh': { projectId: string; url: string; event: 'page.created' | 'page.updated' | 'page.deleted'; attempt?: number }
 }
 
 export type JobName = keyof JobPayloads
