@@ -15,7 +15,7 @@ import type { LabelledSource } from './prompt'
 
 export const NO_ANSWER = "The indexed content doesn't contain enough information to answer this question."
 
-export type Citation = { id: string; title: string | null; url: string; snippet: string }
+export type Citation = { id: string; pageId: string; title: string | null; url: string; snippet: string; similarity: number | null }
 export type FinalAnswer = { answer: string; grounded: boolean; citations: Citation[] }
 
 const modelOutput = z.object({
@@ -66,7 +66,7 @@ export function finaliseAnswer(rawModelText: string, sources: LabelledSource[], 
     .sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)))
     .map((id) => {
       const s = byLabel.get(id)!
-      return { id, title: s.chunk.title, url: s.chunk.sourceUrl, snippet: snippetOf(s.chunk.content) }
+      return { id, pageId: s.chunk.documentId, title: s.chunk.title, url: s.chunk.sourceUrl, snippet: snippetOf(s.chunk.content), similarity: s.chunk.similarity }
     })
   if (!text || citations.length === 0) return { answer: NO_ANSWER, grounded: false, citations: [] }
   return { answer: text, grounded: true, citations }

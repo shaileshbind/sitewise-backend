@@ -88,7 +88,7 @@ async function search(key: string, query: string, ip = nextIp()) {
     }),
     { params: Promise.resolve({}) },
   )
-  const body = (await res.json()) as { citations?: { url: string }[]; error?: { code: string } }
+  const body = (await res.json()) as { sources?: { url: string }[]; error?: { code: string } }
   return { status: res.status, ms: performance.now() - started, body }
 }
 
@@ -107,8 +107,8 @@ async function runLevel(concurrency: number, total: number) {
         const r = await search(c.keys[i % KEYS_PER_CLIENT]!, `What is the ${c.slug}code${n}x1 rule for item ${n}?`)
         latencies.push(r.ms)
         statuses[r.status] = (statuses[r.status] ?? 0) + 1
-        for (const cit of r.body.citations ?? []) if (!cit.url.startsWith(c.site)) crossTenant++
-        if (r.body.citations?.some((cit) => cit.url === `${c.site}page-${n}`)) hits++
+        for (const cit of r.body.sources ?? []) if (!cit.url.startsWith(c.site)) crossTenant++
+        if (r.body.sources?.some((cit) => cit.url === `${c.site}page-${n}`)) hits++
       }
     }),
   )

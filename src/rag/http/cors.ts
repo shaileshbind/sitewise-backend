@@ -1,9 +1,9 @@
 import { withAuthTx } from '../db/tx'
 
 /**
- * CORS for the client search API (section 4): an allow-list per client, stored in the database, echoed back
- * exactly, never `*`. Only publishable keys get CORS headers; a secret key belongs on a server, so a browser that
- * holds one gets no CORS headers and can't read the response.
+ * CORS for the client API (section 4, PLAN_V2 §11): an allow-list per website, stored in the database, echoed back
+ * exactly, never `*`. Only publishable keys and access tokens get CORS headers; a secret key belongs on a server,
+ * so a browser that holds one gets no CORS headers and can't read the response.
  */
 
 const ALLOW_HEADERS = 'authorization, content-type'
@@ -11,8 +11,9 @@ const ALLOW_HEADERS = 'authorization, content-type'
 export function corsHeaders(origin: string): Record<string, string> {
   return {
     'access-control-allow-origin': origin,
-    'access-control-allow-methods': 'POST, OPTIONS',
+    'access-control-allow-methods': 'GET, POST, OPTIONS',
     'access-control-allow-headers': ALLOW_HEADERS,
+    'access-control-expose-headers': 'x-request-id, retry-after',
     'access-control-max-age': '600',
     vary: 'Origin',
   }
@@ -28,4 +29,11 @@ export async function originAllowedByAnyClient(origin: string): Promise<boolean>
     ),
   )
   return rows.length > 0
+}
+
+/** OPTIONS handler body: CORS headers for an origin some servable website allows, otherwise none. */
+export async function preflight(req: Request): Promise<Response> {
+  const origin = req.headers.get('origin')
+  const headers = origin && (await originAllowedByAnyClient(origin)) ? corsHeaders(origin) : {}
+  return new Response(null, { status: 204, headers })
 }

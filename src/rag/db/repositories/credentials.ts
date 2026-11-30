@@ -134,12 +134,22 @@ export type CredentialForAuth = {
   overlapUntil: Date | null
   websiteStatus: string
   websiteDeleted: boolean
+  clientId: string
   clientStatus: string
   allowedOrigins: string[]
 }
 
 /** Pre-authentication lookup by the non-secret prefix (scope 'auth'). */
-export async function findCredentialForAuth(db: AuthDb, prefix: string): Promise<CredentialForAuth | null> {
+export function findCredentialForAuth(db: AuthDb, prefix: string): Promise<CredentialForAuth | null> {
+  return lookupForAuth(db, 'c.lookup_prefix = $1', prefix)
+}
+
+/** Pre-authentication lookup of an access token's parent key by its ID (scope 'auth'). */
+export function findCredentialForAuthById(db: AuthDb, id: string): Promise<CredentialForAuth | null> {
+  return lookupForAuth(db, 'c.id = $1', id)
+}
+
+async function lookupForAuth(db: AuthDb, where: string, value: string): Promise<CredentialForAuth | null> {
   const { rows } = await db.query<{
     id: string
     project_id: string
@@ -152,14 +162,15 @@ export async function findCredentialForAuth(db: AuthDb, prefix: string): Promise
     overlap_until: Date | null
     status: string
     deleted_at: Date | null
+    client_id: string
     client_status: string
     allowed_origins: string[]
   }>(
     `SELECT c.id::text, c.project_id, c.kind, c.credential_hash, c.pepper_version, c.scopes, c.expires_at, c.revoked_at,
-            c.overlap_until, k.status, k.deleted_at, cl.status AS client_status, k.allowed_origins
+            c.overlap_until, k.status, k.deleted_at, k.client_id, cl.status AS client_status, k.allowed_origins
      FROM rag_credentials c JOIN rag_websites k ON k.project_id = c.project_id JOIN rag_clients cl ON cl.client_id = k.client_id
-     WHERE c.lookup_prefix = $1`,
-    [prefix],
+     WHERE ${where}`,
+    [value],
   )
   const r = rows[0]
   if (!r) return null
@@ -175,6 +186,7 @@ export async function findCredentialForAuth(db: AuthDb, prefix: string): Promise
     overlapUntil: r.overlap_until,
     websiteStatus: r.status,
     websiteDeleted: r.deleted_at !== null,
+    clientId: r.client_id,
     clientStatus: r.client_status,
     allowedOrigins: r.allowed_origins,
   }

@@ -22,6 +22,20 @@ const nextConfig: NextConfig = {
         ],
       },
       {
+        // The embeddable widget (PLAN_V2 §12): a script any site may load. /widget/<x.y.z>/ never changes (sites can
+        // pin it with an SRI hash); /widget/v1/ is a short-lived alias to the newest 1.x.
+        source: '/widget/:path*',
+        headers: [
+          { key: 'Access-Control-Allow-Origin', value: '*' },
+          { key: 'Cross-Origin-Resource-Policy', value: 'cross-origin' },
+          { key: 'Cache-Control', value: 'public, max-age=300' },
+        ],
+      },
+      {
+        source: '/widget/:version(\\d+\\.\\d+\\.\\d+)/:file*',
+        headers: [{ key: 'Cache-Control', value: 'public, max-age=31536000, immutable' }],
+      },
+      {
         source: '/api/:path*',
         headers: [
           { key: 'X-Content-Type-Options', value: 'nosniff' },

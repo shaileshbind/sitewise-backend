@@ -111,6 +111,7 @@ describe('two-step delete', () => {
           rag_document_versions: 0,
           rag_documents: 0,
           rag_content_sources: 0,
+          rag_search_feedback: 0,
           rag_search_logs: 0,
           rag_usage_counters: 0,
           rag_usage_events: 0,

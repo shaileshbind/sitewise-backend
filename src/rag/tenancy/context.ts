@@ -19,7 +19,8 @@ export type RequestMeta = { requestId: string; ip: string | null }
 
 export type ProjectContext = {
   readonly projectId: string
-  readonly actor: { type: 'credential'; credentialId: string; kind: 'secret' | 'publishable' } | { type: 'system'; job: string }
+  /** For an access token, credentialId is its parent secret key and jti/sub identify the token and its visitor. */
+  readonly actor: { type: 'credential'; credentialId: string; kind: 'secret' | 'publishable' | 'token'; jti?: string; sub?: string } | { type: 'system'; job: string }
   readonly scopes: readonly string[]
   readonly meta: RequestMeta
   readonly [projectBrand]: true

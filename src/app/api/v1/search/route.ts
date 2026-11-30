@@ -1,59 +1,42 @@
 import { z } from 'zod'
 
-import { getOwnClient } from '@/rag/db/repositories/clients'
-import { withProjectTx } from '@/rag/db/tx'
-import { corsHeaders, originAllowedByAnyClient } from '@/rag/http/cors'
-import { ApiError } from '@/rag/http/errors'
-import { consumeRateLimit } from '@/rag/http/rateLimit'
+import { authenticate, consumeSearchLimits, ownerOf, withCors } from '@/rag/http/clientApi'
+import { preflight } from '@/rag/http/cors'
 import { jsonResponse, readJson, route } from '@/rag/http/route'
-import { MAX_QUERY_CHARS, runSearch } from '@/rag/retrieval/search'
-import { resolveCredential } from '@/rag/tenancy/resolveCredential'
+import { answerPieces, streamEvents } from '@/rag/http/sse'
+import { publicResult } from '@/rag/retrieval/publicResult'
+import { MAX_QUERY_CHARS, runSearch, type SearchOptions } from '@/rag/retrieval/search'
 
 /**
- * Surface B: POST /api/v1/search with `Authorization: Bearer rag_sk_… | rag_pk_…`.
+ * Surface B: POST /api/v1/search with `Authorization: Bearer rag_sk_… | rag_pk_… | rag_at_…` (PLAN_V2 §11).
  *
- * The project is resolved only from the key. Publishable keys must come from one of the client's allowed origins
- * and get CORS headers for exactly that origin; secret keys are for servers and never get CORS headers.
- * Per-IP limits, per-key limits from the client's plan, monthly quotas, 16 KB body limit, uniform errors with a request ID.
+ * The website is resolved only from the credential. Browser credentials (publishable keys, access tokens) must come
+ * from one of the website's allowed origins and get CORS headers for exactly that origin; secret keys never do.
+ * `"stream": true` answers with server-sent events: progress, then the checked answer in pieces, sources and done.
+ * Per-IP limits, per-key limits from the client's plan, monthly quotas, a 16 KB body, uniform errors with a request ID.
  */
 
-const body = z.object({ query: z.string().max(MAX_QUERY_CHARS * 4) }).strict()
+const body = z.object({ query: z.string().max(MAX_QUERY_CHARS * 4), stream: z.boolean().optional() }).strict()
 
-// A publishable key is public, so it also gets a daily ceiling well below what its per-minute limit would allow.
-const KEY_DAILY_LIMITS = { secret: 20_000, publishable: 2_000 } as const
-
-export const OPTIONS = route({ name: 'search.preflight', ipLimit: { limit: 120, windowSeconds: 60 } }, async ({ req }) => {
-  const origin = req.headers.get('origin')
-  const headers = origin && (await originAllowedByAnyClient(origin)) ? corsHeaders(origin) : {}
-  return new Response(null, { status: 204, headers })
-})
+export const OPTIONS = route({ name: 'search.preflight', ipLimit: { limit: 120, windowSeconds: 60 } }, async ({ req }) => preflight(req))
 
 export const POST = route({ name: 'search', ipLimit: { limit: 60, windowSeconds: 60 } }, async ({ req, requestId, ip }) => {
-  const origin = req.headers.get('origin')
-  const auth = await resolveCredential({ authorization: req.headers.get('authorization'), origin, requiredScope: 'search:read', meta: { requestId, ip } })
-  if (!auth.ok) {
-    if (auth.reason === 'origin_not_allowed') throw new ApiError('origin_not_allowed', 'This origin is not allowed to use this key.')
-    throw new ApiError('unauthorized', 'A valid API key is required.')
-  }
-  const actor = auth.ctx.actor
-  if (actor.type !== 'credential') throw new ApiError('unauthorized', 'A valid API key is required.')
-  const cors = actor.kind === 'publishable' && origin ? corsHeaders(origin) : {}
+  const caller = await authenticate(req, { requestId, ip }, ['secret', 'publishable', 'token'])
+  return withCors(caller, async () => {
+    await consumeSearchLimits(caller, await ownerOf(caller))
+    const { query, stream } = await readJson(req, body, 16 * 1024)
+    const options: SearchOptions = { channel: 'api', requestId, credentialId: caller.credentialId }
+    if (!stream) return jsonResponse(publicResult(requestId, await runSearch(caller.ctx, query, options)), { requestId, headers: caller.cors })
 
-  try {
-    // Per-minute key limits come from the client's plan (secret keys on servers, publishable keys in browsers).
-    const owner = await withProjectTx(auth.ctx, getOwnClient)
-    if (!owner) throw new ApiError('unauthorized', 'A valid API key is required.')
-    const perMinute = actor.kind === 'secret' ? owner.limits.keyRpmSecret : owner.limits.keyRpmBrowser
-    const rl = await consumeRateLimit(`cred:${actor.credentialId}:search`, perMinute, 60)
-    if (!rl.allowed) throw new ApiError('rate_limited', 'Too many requests', undefined, { 'retry-after': String(rl.retryAfterSeconds) })
-    const daily = await consumeRateLimit(`cred:${actor.credentialId}:search:day`, KEY_DAILY_LIMITS[actor.kind], 86_400)
-    if (!daily.allowed) throw new ApiError('rate_limited', 'Daily limit for this key reached', undefined, { 'retry-after': String(daily.retryAfterSeconds) })
-    const { query } = await readJson(req, body, 16 * 1024)
-    const result = await runSearch(auth.ctx, query, { channel: 'api', requestId, credentialId: actor.credentialId })
-    return jsonResponse({ requestId, answer: result.answer, grounded: result.grounded, citations: result.citations }, { requestId, headers: cors })
-  } catch (err) {
-    // Errors carry the same CORS headers, so a browser widget can read them.
-    if (err instanceof ApiError) throw new ApiError(err.code, err.message, err.details, { ...err.headers, ...cors })
-    throw err
-  }
+    return streamEvents(
+      (emit) => runSearch(caller.ctx, query, { ...options, onStage: (stage) => emit('status', { stage }) }),
+      (result, emit) => {
+        const r = publicResult(requestId, result)
+        for (const delta of answerPieces(r.answer)) emit('answer', { delta })
+        emit('sources', { sources: r.sources })
+        emit('done', { requestId, insufficientContext: r.insufficientContext, usage: r.usage })
+      },
+      { requestId, headers: caller.cors },
+    )
+  })
 })

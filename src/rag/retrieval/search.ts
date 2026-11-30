@@ -27,7 +27,19 @@ import { redactQuery } from './redact'
 
 export const MAX_QUERY_CHARS = 500
 
-export type SearchOptions = { channel: 'api' | 'playground'; requestId: string; credentialId?: string | null; includeDebug?: boolean }
+export type SearchStage = 'retrieving' | 'generating'
+
+export type SearchOptions = {
+  channel: 'api' | 'playground'
+  requestId: string
+  credentialId?: string | null
+  includeDebug?: boolean
+  /** Progress for streaming callers; called only after every check (key, status, quota) has passed. */
+  onStage?: (stage: SearchStage) => void
+}
+
+/** Tokens of the answer model as the provider reported them; the query embedding (a few tokens) isn't included. */
+export type SearchUsage = { inputTokens: number; outputTokens: number; estimated: boolean }
 
 export type RetrievedForDebug = { id: string; chunkId: string; documentId: string; title: string | null; url: string; similarity: number | null; keywordRank: number | null; rrf: number; snippet: string }
 
@@ -35,6 +47,7 @@ export type SearchResult = {
   answer: string
   grounded: boolean
   citations: Citation[]
+  usage: SearchUsage
   debug?: { retrieved: RetrievedForDebug[]; model: string | null; promptTokens: number; completionTokens: number; threshold: number | null; topSimilarity: number | null }
 }
 
@@ -199,8 +212,10 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
     return result
   }
 
+  const noUsage: SearchUsage = { inputTokens: 0, outputTokens: 0, estimated: false }
   try {
     // 3–5. Embed the query, hybrid retrieval, dedupe, per-document cap, threshold.
+    o.onStage?.('retrieving')
     const r = await retrieveForQuery(ctx, client, query)
     selected = r.selected
     tokens += r.queryTokens
@@ -224,7 +239,7 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
 
     // Nothing relevant: answer "not enough information" without spending a generation call.
     if (context.sources.length === 0 || !meetsThreshold) {
-      const result: SearchResult = { answer: NO_ANSWER, grounded: false, citations: [] }
+      const result: SearchResult = { answer: NO_ANSWER, grounded: false, citations: [], usage: noUsage }
       if (o.includeDebug) result.debug = { retrieved: debugRetrieved(), model: null, promptTokens: 0, completionTokens: 0, ...debugBase }
       return await finish(result, 'no_answer')
     }
@@ -237,6 +252,7 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
     const chatBudget = await reserveChatBudget(ctx.projectId)
     if (!chatBudget.ok) throw unavailable(chatBudget.retryAfterSeconds)
     const maxAnswerTokens = client.aiConfig.maxAnswerTokens ?? 512
+    o.onStage?.('generating')
     chat = await chatProvider.generate({
       system: systemPrompt({ siteName: client.name, maxAnswerWords: Math.round(maxAnswerTokens * 0.75), extraInstructions: client.aiConfig.extraInstructions }),
       user: userPrompt(context.text, query),
@@ -249,7 +265,7 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
       recordUsage(db, { kind: 'generate', provider: chatProvider.provider, model: chatProvider.model, requests: 1, inputTokens: chat!.promptTokens, outputTokens: chat!.completionTokens }),
     )
     const final = finaliseAnswer(chat.text, context.sources, { maxChars: maxAnswerTokens * 6, meetsThreshold })
-    const result: SearchResult = { ...final }
+    const result: SearchResult = { ...final, usage: { inputTokens: chat.promptTokens, outputTokens: chat.completionTokens, estimated: false } }
     if (o.includeDebug) result.debug = { retrieved: debugRetrieved(), model, promptTokens: chat.promptTokens, completionTokens: chat.completionTokens, ...debugBase }
     return await finish(result, final.grounded ? 'answered' : 'no_answer')
   } catch (err) {
@@ -262,7 +278,7 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
     if (!(err instanceof ApiError) && !(err instanceof ProviderUnavailableError) && !(err instanceof EmbeddingError)) {
       log.error('search failed', { requestId: o.requestId, projectId: ctx.projectId, err })
     }
-    await finish({ answer: '', grounded: false, citations: [] }, 'error', apiErr.code)
+    await finish({ answer: '', grounded: false, citations: [], usage: noUsage }, 'error', apiErr.code)
     throw apiErr
   }
 }

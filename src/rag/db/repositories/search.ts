@@ -75,6 +75,24 @@ export async function insertSearchLog(db: ProjectDb, l: SearchLog): Promise<void
   )
 }
 
+/** Whether this website logged the search `requestId` within the last `days` days (feedback may only rate those). */
+export async function recentSearchExists(db: ProjectDb, requestId: string, days: number): Promise<boolean> {
+  const { rows } = await db.query(
+    `SELECT 1 FROM rag_search_logs WHERE project_id = $1 AND request_id = $2 AND created_at > now() - make_interval(days => $3)`,
+    [db.ctx.projectId, requestId, days],
+  )
+  return rows.length > 0
+}
+
+/** One rating per search; the last one wins. The comment must already be redacted. */
+export async function upsertFeedback(db: ProjectDb, requestId: string, rating: 1 | -1, commentRedacted: string | null): Promise<void> {
+  await db.query(
+    `INSERT INTO rag_search_feedback (project_id, request_id, rating, comment_redacted) VALUES ($1, $2, $3, $4)
+     ON CONFLICT (project_id, request_id) DO UPDATE SET rating = EXCLUDED.rating, comment_redacted = EXCLUDED.comment_redacted, updated_at = now()`,
+    [db.ctx.projectId, requestId, rating, commentRedacted],
+  )
+}
+
 /** Retention (section 11): deletes logs older than each client's retention period. Platform scope. */
 export async function pruneSearchLogs(db: PlatformDb): Promise<number> {
   const r = await db.query(

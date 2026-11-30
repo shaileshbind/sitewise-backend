@@ -91,7 +91,17 @@ async function search(key: string | null, query: unknown, headers: Record<string
     }),
     { params: Promise.resolve({}) },
   )
-  return { status: res.status, headers: res.headers, body: (await res.json()) as { answer?: string; grounded?: boolean; citations?: { id: string; url: string; title: string }[]; error?: { code: string } } }
+  return {
+    status: res.status,
+    headers: res.headers,
+    body: (await res.json()) as {
+      answer?: string
+      insufficientContext?: boolean
+      sources?: { id: string; pageId: string; url: string; title: string; similarity: number | null }[]
+      usage?: { inputTokens: number; outputTokens: number; estimated: boolean }
+      error?: { code: string }
+    },
+  }
 }
 
 beforeEach(async () => {
@@ -130,12 +140,14 @@ describe('answers come only from the key’s own client', () => {
   it('the same question gives each client its own facts, with server-built citations', async () => {
     const a = await search(aSecret, 'How long does standard shipping take?')
     expect(a.status).toBe(200)
-    expect(a.body).toMatchObject({ grounded: true, answer: 'Acme standard shipping takes 3 business days. [c1]' })
-    expect(a.body.citations).toEqual([{ id: 'c1', title: 'Acme shipping', url: 'https://acme.example/shipping', snippet: expect.stringContaining('Acme standard shipping') }])
+    expect(a.body).toMatchObject({ insufficientContext: false, answer: 'Acme standard shipping takes 3 business days. [c1]', usage: { inputTokens: 100, outputTokens: 20, estimated: false } })
+    expect(a.body.sources).toEqual([
+      { id: 'c1', pageId: expect.stringMatching(/^\d+$/), title: 'Acme shipping', url: 'https://acme.example/shipping', snippet: expect.stringContaining('Acme standard shipping'), similarity: expect.any(Number) },
+    ])
 
     const b = await search(bSecret, 'How long does standard shipping take?')
     expect(b.body.answer).toBe('Beta standard shipping takes 9 business days. [c1]')
-    expect(b.body.citations!.map((c) => c.url)).toEqual(['https://beta.example/shipping'])
+    expect(b.body.sources!.map((c) => c.url)).toEqual(['https://beta.example/shipping'])
   })
 
   it("the model never sees another client's content, any key, or platform configuration", async () => {
@@ -148,26 +160,27 @@ describe('answers come only from the key’s own client', () => {
 
   it('finds exact product codes through full-text search', async () => {
     const r = await search(aSecret, 'XJ-9000 warranty')
-    expect(r.body.citations!.map((c) => c.url)).toEqual(['https://acme.example/widget'])
+    expect(r.body.sources!.map((c) => c.url)).toEqual(['https://acme.example/widget'])
   })
 
   it('only indexed documents are searchable (not pending, tombstoned or superseded)', async () => {
     await rawAs({ scope: 'platform' }, `UPDATE rag_documents SET status = 'tombstoned', tombstoned_at = now() WHERE normalized_url = 'https://acme.example/shipping'`)
     const r = await search(aSecret, 'How long does standard shipping take?')
-    expect(r.body.citations ?? []).not.toContainEqual(expect.objectContaining({ url: 'https://acme.example/shipping' }))
+    expect(r.body.sources ?? []).not.toContainEqual(expect.objectContaining({ url: 'https://acme.example/shipping' }))
   })
 })
 
 describe('no-answer behaviour', () => {
   it('declines when the content has no answer, and never invents a citation', async () => {
     const r = await search(aSecret, 'Who founded the company and when?')
-    expect(r.body).toEqual({ requestId: expect.any(String), answer: NO_ANSWER, grounded: false, citations: [] })
+    // The model was asked and declined: its tokens are reported.
+    expect(r.body).toEqual({ requestId: expect.any(String), answer: NO_ANSWER, insufficientContext: true, sources: [], usage: { inputTokens: 100, outputTokens: 20, estimated: false } })
   })
 
   it('below the calibrated threshold, it answers "not enough information" without calling the model', async () => {
     await updateWebsiteDetails(adminCtx(), A, { retrievalConfig: { similarityThreshold: 0.999 } }, publicResolver)
     const r = await search(aSecret, 'How long does standard shipping take?')
-    expect(r.body).toMatchObject({ answer: NO_ANSWER, grounded: false })
+    expect(r.body).toMatchObject({ answer: NO_ANSWER, insufficientContext: true })
     expect(prompts).toHaveLength(0)
   })
 })

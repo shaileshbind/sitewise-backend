@@ -1,4 +1,4 @@
-import { aiConfigSchema, indexingConfigSchema, retrievalConfigSchema, type AiConfig, type IndexingConfig, type RetrievalConfig } from '../../domain/websiteConfig'
+import { aiConfigSchema, indexingConfigSchema, retrievalConfigSchema, widgetConfigSchema, type AiConfig, type IndexingConfig, type RetrievalConfig, type WidgetConfig } from '../../domain/websiteConfig'
 import { coverage, type CoveringRecord } from '../../verification/coverage'
 import { ensureClientScope, type PlatformDb, type ProjectDb } from '../tx'
 import type { ClientStatus } from './clients'
@@ -34,6 +34,7 @@ export type Website = {
   aiConfig: AiConfig
   indexingConfig: IndexingConfig
   retrievalConfig: RetrievalConfig
+  widgetConfig: WidgetConfig
   quotaMonthlyRequests: number | null
   quotaMonthlyTokens: number | null
   quotaSoftPct: number
@@ -66,6 +67,7 @@ type WebsiteRow = {
   ai_config: unknown
   indexing_config: unknown
   retrieval_config: unknown
+  widget_config: unknown
   quota_monthly_requests: number | null
   quota_monthly_tokens: string | null
   quota_soft_pct: number
@@ -85,7 +87,7 @@ type WebsiteRow = {
 
 // Never select byo_ai_key_enc: encrypted secrets are read only by the code that uses them.
 const COLUMNS = `w.project_id, w.client_id, c.name AS client_name, c.status AS client_status, w.name, w.contact_name, w.contact_email,
-  w.website_url, w.website_host, w.include_subdomains, w.status, w.allowed_origins, w.ai_config, w.indexing_config, w.retrieval_config,
+  w.website_url, w.website_host, w.include_subdomains, w.status, w.allowed_origins, w.ai_config, w.indexing_config, w.retrieval_config, w.widget_config,
   w.quota_monthly_requests, w.quota_monthly_tokens::text, w.quota_soft_pct, w.store_answers, (w.byo_ai_key_enc IS NOT NULL) AS has_own_ai_key,
   w.active_embedding_space, w.reembed_target_space, w.log_retention_days, w.deleted_with_client, w.deleted_at, w.hard_delete_after,
   w.created_at, w.updated_at,
@@ -115,6 +117,7 @@ function toWebsite(r: WebsiteRow): Website {
     aiConfig: aiConfigSchema.parse(r.ai_config),
     indexingConfig,
     retrievalConfig: retrievalConfigSchema.parse(r.retrieval_config),
+    widgetConfig: widgetConfigSchema.parse(r.widget_config),
     quotaMonthlyRequests: r.quota_monthly_requests,
     quotaMonthlyTokens: r.quota_monthly_tokens === null ? null : Number(r.quota_monthly_tokens),
     quotaSoftPct: r.quota_soft_pct,
@@ -229,7 +232,7 @@ export async function getOwnWebsite(db: ProjectDb): Promise<Website | null> {
   return rows[0] ? toWebsite(rows[0]) : null
 }
 
-export type WebsitePatch = Partial<Omit<NewWebsite, 'websiteHost' | 'clientId'>> & { websiteHost?: string; storeAnswers?: boolean; quotaSoftPct?: number }
+export type WebsitePatch = Partial<Omit<NewWebsite, 'websiteHost' | 'clientId'>> & { websiteHost?: string; storeAnswers?: boolean; quotaSoftPct?: number; widgetConfig?: WidgetConfig }
 
 const PATCH_COLUMNS: Record<keyof WebsitePatch, string> = {
   name: 'name',
@@ -242,6 +245,7 @@ const PATCH_COLUMNS: Record<keyof WebsitePatch, string> = {
   aiConfig: 'ai_config',
   indexingConfig: 'indexing_config',
   retrievalConfig: 'retrieval_config',
+  widgetConfig: 'widget_config',
   quotaMonthlyRequests: 'quota_monthly_requests',
   quotaMonthlyTokens: 'quota_monthly_tokens',
   quotaSoftPct: 'quota_soft_pct',
@@ -345,6 +349,7 @@ export const PROJECT_TABLES_DELETE_ORDER = [
   'rag_document_versions',
   'rag_documents',
   'rag_content_sources',
+  'rag_search_feedback',
   'rag_search_logs',
   'rag_usage_counters',
   'rag_usage_events',

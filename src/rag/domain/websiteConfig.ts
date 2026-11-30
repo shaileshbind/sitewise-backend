@@ -50,6 +50,44 @@ export const retrievalConfigSchema = z
   })
   .strict()
 
+/** Plain one-line text: no control characters or angle brackets (the widget renders text only anyway). */
+const plainText = (max: number) =>
+  z
+    .string()
+    .trim()
+    .max(max)
+    .refine((v) => !/[\u0000-\u001F\u007F<>]/.test(v), 'must be plain text without control characters or < >')
+
+/**
+ * The widget's public settings (PLAN_V2 §11), served to browsers by GET /api/v1/config. Strict and fully
+ * defaulted, so a stored `{}` reads as the default widget. Every text is rendered as text by the widget.
+ */
+export const widgetConfigSchema = z
+  .object({
+    assistantName: plainText(60).min(1).default('Site assistant'),
+    welcomeMessage: plainText(300).default('Ask a question about this website.'),
+    placeholder: plainText(100).default('Ask a question…'),
+    suggestedQuestions: z.array(plainText(150).min(1)).max(6).default([]),
+    /** BCP 47 tag for the widget's own labels and the answer language hint, e.g. "en" or "fr-CA". */
+    language: z.string().regex(/^[a-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2}$/, 'a language tag such as en or fr-CA').default('en'),
+    theme: z.enum(['light', 'dark', 'auto']).default('auto'),
+    primaryColor: z.string().regex(/^#[0-9a-fA-F]{6}$/, 'a colour such as #2f5bea').default('#2f5bea'),
+    logoUrl: z
+      .string()
+      .max(2048)
+      .url()
+      .refine((u) => u.startsWith('https://'), 'must be an https URL')
+      .nullable()
+      .default(null),
+    position: z.enum(['bottom-right', 'bottom-left', 'inline']).default('bottom-right'),
+    showSources: z.boolean().default(true),
+    feedback: z.boolean().default(true),
+    poweredBy: z.boolean().default(true),
+  })
+  .strict()
+
+export type WidgetConfig = z.infer<typeof widgetConfigSchema>
+
 export type AiConfig = z.infer<typeof aiConfigSchema>
 export type IndexingConfig = z.infer<typeof indexingConfigSchema>
 export type RetrievalConfig = z.infer<typeof retrievalConfigSchema>
