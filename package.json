@@ -17,6 +17,7 @@
     "worker": "node --env-file-if-exists=.env --env-file-if-exists=.env.local --import tsx src/worker/index.ts",
     "calibrate": "node --env-file-if-exists=.env --env-file-if-exists=.env.local --import tsx src/scripts/calibrate.ts",
     "eval:injection": "node --env-file-if-exists=.env --env-file-if-exists=.env.local --import tsx src/scripts/eval-injection.ts",
+    "eval:rushdb": "node --env-file-if-exists=.env --env-file-if-exists=.env.local --import tsx src/scripts/eval-rushdb.ts",
     "seed:demo": "node --env-file-if-exists=.env --env-file-if-exists=.env.local --import tsx src/scripts/seed-demo.ts",
     "lint": "eslint src tests",
     "typecheck": "tsc --noEmit",
