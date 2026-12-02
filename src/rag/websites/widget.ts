@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { getCoreEnv } from '../config/env'
 import { audit } from '../db/repositories/audit'
 import { getWebsite, updateWebsite } from '../db/repositories/websites'
-import { withPlatformTx } from '../db/tx'
+import { withPlatformTx, type PlatformDb, type ProjectDb } from '../db/tx'
 import { widgetConfigSchema, type WidgetConfig } from '../domain/websiteConfig'
 import { ApiError } from '../http/errors'
 import type { AdminContext } from '../tenancy/context'
@@ -40,13 +40,16 @@ export async function getWidget(admin: AdminContext, projectId: string): Promise
 
 /** Replaces the widget settings (fields left out take their defaults). */
 export async function setWidget(admin: AdminContext, projectId: string, input: z.input<typeof widgetConfigSchema>): Promise<{ widget: WidgetConfig; embed: WidgetEmbed | null }> {
+  return withPlatformTx(admin, (db) => applyWidget(db, projectId, input))
+}
+
+/** Replaces the widget settings, by an administrator or (in the website's own scope) its client's users. */
+export async function applyWidget(db: PlatformDb | ProjectDb, projectId: string, input: z.input<typeof widgetConfigSchema>): Promise<{ widget: WidgetConfig; embed: WidgetEmbed | null }> {
   const widget = widgetConfigSchema.parse(input)
-  return withPlatformTx(admin, async (db) => {
-    const before = await getWebsite(db, projectId, { forUpdate: true })
-    if (!before) throw new ApiError('not_found', 'Website not found')
-    if (before.status === 'pending_deletion') throw new ApiError('conflict', 'Website is scheduled for deletion; restore it first')
-    const updated = (await updateWebsite(db, projectId, { widgetConfig: widget }))!
-    await audit(db, { action: 'website.widget', targetType: 'website', targetId: projectId, projectId, details: { fields: Object.keys(input) } })
-    return { widget: updated.widgetConfig, embed: readWidgetManifest() }
-  })
+  const before = await getWebsite(db, projectId, { forUpdate: true })
+  if (!before) throw new ApiError('not_found', 'Website not found')
+  if (before.status === 'pending_deletion') throw new ApiError('conflict', 'Website is scheduled for deletion; restore it first')
+  const updated = (await updateWebsite(db, projectId, { widgetConfig: widget }))!
+  await audit(db, { action: 'website.widget', targetType: 'website', targetId: projectId, projectId, details: { fields: Object.keys(input) } })
+  return { widget: updated.widgetConfig, embed: readWidgetManifest() }
 }

@@ -13,6 +13,7 @@ export const planIdParam = z.object({ planId: z.string().regex(/^\d{1,5}$/) })
 export const credentialIdParam = z.object({ credentialId: z.string().regex(/^\d{1,18}$/) })
 export const crawlIdParam = z.object({ crawlId: z.string().regex(/^\d{1,18}$/) })
 export const documentIdParam = z.object({ documentId: z.string().regex(/^\d{1,18}$/) })
+export const userIdParam = z.object({ userId: z.uuid() })
 
 /** A malformed ID is reported as not found, the same as an unknown one. */
 export function parseParams<S extends z.ZodType>(schema: S, params: unknown): z.infer<S> {

@@ -17,7 +17,7 @@ import {
   updateWebsite,
   type Website,
 } from '../db/repositories/websites'
-import { withPlatformTx, type PlatformDb } from '../db/tx'
+import { withPlatformTx, type PlatformDb, type ProjectDb } from '../db/tx'
 import { chatModelAllowed, recrawlIntervalAllowed, type Limits } from '../domain/limits'
 import { aiConfigSchema, allowedOriginsSchema, indexingConfigSchema, retrievalConfigSchema, RULE_KEYS, type IndexingConfig } from '../domain/websiteConfig'
 import { ApiError } from '../http/errors'
@@ -274,12 +274,15 @@ export async function setCrawlRules(admin: AdminContext, projectId: string, inpu
 }
 
 export async function setAllowedOrigins(admin: AdminContext, projectId: string, origins: string[]): Promise<Website> {
-  return withPlatformTx(admin, async (db) => {
-    const updated = await updateWebsite(db, projectId, { allowedOrigins: origins })
-    if (!updated) throw new ApiError('not_found', 'Website not found or scheduled for deletion')
-    await audit(db, { action: 'website.origins', targetType: 'website', targetId: projectId, projectId, details: { origins } })
-    return updated
-  })
+  return withPlatformTx(admin, (db) => applyAllowedOrigins(db, projectId, origins))
+}
+
+/** Replaces the allowed origins, by an administrator or (in the website's own scope) its client's users. */
+export async function applyAllowedOrigins(db: PlatformDb | ProjectDb, projectId: string, origins: string[]): Promise<Website> {
+  const updated = await updateWebsite(db, projectId, { allowedOrigins: origins })
+  if (!updated) throw new ApiError('not_found', 'Website not found or scheduled for deletion')
+  await audit(db, { action: 'website.origins', targetType: 'website', targetId: projectId, projectId, details: { origins } })
+  return updated
 }
 
 /**

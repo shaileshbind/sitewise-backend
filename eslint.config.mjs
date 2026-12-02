@@ -21,6 +21,22 @@ const eslintConfig = [
       ],
     },
   },
+  {
+    // The client dashboard (ADR-066) works in client scope and, per website, in that website's project scope.
+    files: ['src/app/api/portal/**/*.ts', 'src/rag/portal/**/*.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            { name: '@/rag/db/tx', importNames: ['withPlatformTx'], message: 'Client dashboard code must use withClientTx or withClientWebsite.' },
+            { name: '../db/tx', importNames: ['withPlatformTx'], message: 'Client dashboard code must use withClientTx or withClientWebsite.' },
+            { name: '@/rag/http/adminRoute', message: 'Client dashboard routes use portalRoute.' },
+          ],
+        },
+      ],
+    },
+  },
   { ignores: ['.next/', 'src/migrations/', 'src/payload-types.ts', 'src/app/(payload)/'] },
 ]
 

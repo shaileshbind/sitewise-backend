@@ -12,6 +12,7 @@ import { V2_ANALYTICS_DOWN, V2_ANALYTICS_UP } from './v2AnalyticsSchema'
 import { V2_HARDENING_DOWN, V2_HARDENING_UP } from './v2HardeningSchema'
 import { V2_CONVERSATIONS_DOWN, V2_CONVERSATIONS_UP } from './v2ConversationsSchema'
 import { V2_RENDERING_DOWN, V2_RENDERING_UP } from './v2RenderingSchema'
+import { V2_CLIENT_LOGINS_DOWN, V2_CLIENT_LOGINS_UP } from './v2ClientLoginsSchema'
 
 /** rag_* schema steps in migration order (the Payload migrations apply the same SQL). Used by tests to build a fresh schema. */
 export const RAG_SCHEMA_STEPS: { name: string; up: string; down: string }[] = [
@@ -29,4 +30,5 @@ export const RAG_SCHEMA_STEPS: { name: string; up: string; down: string }[] = [
   { name: 'v2-hardening', up: V2_HARDENING_UP, down: V2_HARDENING_DOWN },
   { name: 'v2-rendering', up: V2_RENDERING_UP, down: V2_RENDERING_DOWN },
   { name: 'v2-conversations', up: V2_CONVERSATIONS_UP, down: V2_CONVERSATIONS_DOWN },
+  { name: 'v2-client-logins', up: V2_CLIENT_LOGINS_UP, down: V2_CLIENT_LOGINS_DOWN },
 ]

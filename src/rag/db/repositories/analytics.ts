@@ -1,4 +1,4 @@
-import type { PlatformDb } from '../tx'
+import type { PlatformDb, ProjectDb } from '../tx'
 
 /**
  * Analytics reads (PLAN_V2 §13), per platform, client, website and key. Charts and totals come from the daily
@@ -65,7 +65,7 @@ const ms = (v: string | null | undefined) => (v === null || v === undefined ? nu
 const usd = (micros: string | null | undefined) => Number(micros ?? 0) / 1_000_000
 
 /** One row per day in the range (days without activity are zeros), plus totals. */
-export async function analyticsSeries(db: PlatformDb, scope: AnalyticsScope, range: DayRange): Promise<{ days: DayFigures[]; totals: Omit<DayFigures, 'day'> }> {
+export async function analyticsSeries(db: PlatformDb | ProjectDb, scope: AnalyticsScope, range: DayRange): Promise<{ days: DayFigures[]; totals: Omit<DayFigures, 'day'> }> {
   const { where, params } = scoped(scope)
   const args = [range.from, range.to, ...params]
   const s = await db.query<SearchRow & { day: string }>(
@@ -136,7 +136,7 @@ const BREAKDOWNS = {
 } as const
 
 /** Totals per client, website or key over the range, busiest first. Key "0" is usage without a key (playground, indexing). */
-export async function analyticsBreakdown(db: PlatformDb, scope: AnalyticsScope, range: DayRange, by: keyof typeof BREAKDOWNS, limit = 50): Promise<BreakdownRow[]> {
+export async function analyticsBreakdown(db: PlatformDb | ProjectDb, scope: AnalyticsScope, range: DayRange, by: keyof typeof BREAKDOWNS, limit = 50): Promise<BreakdownRow[]> {
   const b = BREAKDOWNS[by]
   const { where, params } = scoped(scope)
   const args = [range.from, range.to, ...params]
@@ -166,7 +166,7 @@ export async function analyticsBreakdown(db: PlatformDb, scope: AnalyticsScope, 
 }
 
 /** Tokens and cost per kind of AI call and channel (`via`) over the range. */
-export async function usageByKind(db: PlatformDb, scope: AnalyticsScope, range: DayRange) {
+export async function usageByKind(db: PlatformDb | ProjectDb, scope: AnalyticsScope, range: DayRange) {
   const { where, params } = scoped(scope)
   const { rows } = await db.query<UsageRow & { kind: string; via: string; provider: string; model: string }>(
     `SELECT kind, via, provider, model, ${usageSums} FROM rag_usage_daily WHERE ${where} GROUP BY kind, via, provider, model ORDER BY kind, via, provider, model`,
@@ -182,7 +182,7 @@ export type QuestionRow = { question: string; asked: number; answered: number; n
  * retention). Questions are grouped case- and whitespace-insensitively, a follow-up by its standalone version (so "and
  * the price?" counts with the question it stands for); errors and the admin playground are left out.
  */
-export async function websiteQuestions(db: PlatformDb, projectId: string, days: number, limit = 25): Promise<{ top: QuestionRow[]; unanswered: QuestionRow[] }> {
+export async function websiteQuestions(db: PlatformDb | ProjectDb, projectId: string, days: number, limit = 25): Promise<{ top: QuestionRow[]; unanswered: QuestionRow[] }> {
   const base = `SELECT min(coalesce(l.standalone_query_redacted, l.query_redacted)) AS question, count(*)::int AS asked,
       count(*) FILTER (WHERE l.status = 'answered')::int AS answered, count(*) FILTER (WHERE l.status = 'no_answer')::int AS no_answer,
       count(f.rating) FILTER (WHERE f.rating = -1)::int AS disliked, max(l.created_at) AS last_asked_at
@@ -209,7 +209,7 @@ export async function websiteQuestions(db: PlatformDb, projectId: string, days: 
 }
 
 /** Index health for one website: pages by status, stale and failed pages with reasons, the last crawl and its failed URLs. */
-export async function websiteIndexHealth(db: PlatformDb, projectId: string, limit = 50) {
+export async function websiteIndexHealth(db: PlatformDb | ProjectDb, projectId: string, limit = 50) {
   const byStatus = await db.query<{ status: string; n: number }>(
     `SELECT status, count(*)::int AS n FROM rag_documents WHERE project_id = $1 AND status <> 'superseded' GROUP BY status`,
     [projectId],

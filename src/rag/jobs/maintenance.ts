@@ -9,6 +9,7 @@ import { enqueuePages } from '../crawler/worker'
 import { claimPendingDocuments, listSpaces } from '../db/repositories/chunks'
 import { claimRunDispatches, claimSyncRequests, insertCmsRun, pruneWebhookNonces } from '../db/repositories/cms'
 import { claimDispatches, pendingUrlIds, recoverStuckUrls, requestDispatch } from '../db/repositories/crawl'
+import { pruneClientLogins } from '../db/repositories/clientUsers'
 import { pruneVersions } from '../db/repositories/documents'
 import { pruneSearchLogs } from '../db/repositories/search'
 import { claimRefreshRequests, pruneRefreshRequests } from '../db/repositories/sync'
@@ -165,12 +166,14 @@ export async function runRollups(): Promise<number> {
 }
 
 /**
- * Hourly: old webhook nonces, finished rate-limit windows, Markdown versions beyond each website's limit, and page
- * refresh requests an inactive website left behind for a week.
+ * Hourly: old webhook nonces, finished rate-limit windows, Markdown versions beyond each website's limit, page
+ * refresh requests an inactive website left behind for a week, and client dashboard sessions and links that ended
+ * more than a day ago.
  */
 export async function runPrune(): Promise<number> {
   const nonces = await withPlatformTx(systemAdmin('prune'), (db) => pruneWebhookNonces(db, 3600))
   const versions = await withPlatformTx(systemAdmin('prune'), (db) => pruneVersions(db))
   const refreshes = await withPlatformTx(systemAdmin('prune'), (db) => pruneRefreshRequests(db))
-  return (await pruneRateLimits()) + nonces + versions + refreshes
+  const logins = await withPlatformTx(systemAdmin('prune'), (db) => pruneClientLogins(db))
+  return (await pruneRateLimits()) + nonces + versions + refreshes + logins.sessions + logins.links
 }

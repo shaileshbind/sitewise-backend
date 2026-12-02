@@ -194,7 +194,7 @@ export type DocumentSummary = {
 }
 
 export async function listDocuments(
-  db: PlatformDb,
+  db: PlatformDb | ProjectDb,
   projectId: string,
   f: { status?: DocumentStatus; q?: string; limit: number; offset: number },
 ): Promise<{ items: DocumentSummary[]; total: number }> {

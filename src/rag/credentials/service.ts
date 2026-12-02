@@ -2,7 +2,7 @@ import { CURRENT_PEPPER_VERSION, hashCredential } from '../crypto/credentialHash
 import { getPepper } from '../crypto/keys'
 import { audit } from '../db/repositories/audit'
 import { getCredential, insertCredential, revokeCredential, setOverlapEnd, type Credential } from '../db/repositories/credentials'
-import type { PlatformDb } from '../db/tx'
+import type { PlatformDb, ProjectDb } from '../db/tx'
 import { ApiError } from '../http/errors'
 import { generateToken, type CredentialKind } from './token'
 
@@ -27,12 +27,15 @@ export type IssueInput = {
 
 export type IssuedCredential = { credential: Credential; token: string }
 
-function createdBy(db: PlatformDb): string {
+function createdBy(db: PlatformDb | ProjectDb): string {
   const a = db.ctx.actor
-  return a.type === 'admin' ? `admin:${a.userId}` : `system:${a.job}`
+  if (a.type === 'admin') return `admin:${a.userId}`
+  if (a.type === 'client_user') return `client_user:${a.userId}`
+  if (a.type === 'credential') return `credential:${a.credentialId}`
+  return `system:${a.job}`
 }
 
-export async function issueCredential(db: PlatformDb, input: IssueInput): Promise<IssuedCredential> {
+export async function issueCredential(db: PlatformDb | ProjectDb, input: IssueInput): Promise<IssuedCredential> {
   const scopes = input.kind === 'publishable' ? PUBLISHABLE_SCOPES : (input.scopes ?? ['search:read'])
   if (input.expiresAt && input.expiresAt.getTime() <= Date.now()) throw new ApiError('invalid_request', 'expiresAt must be in the future')
   const { prefix, token } = generateToken(input.kind)
@@ -62,7 +65,7 @@ export async function issueCredential(db: PlatformDb, input: IssueInput): Promis
  * Issues a replacement with the same kind, scopes and label. The old credential keeps working until the overlap
  * window ends (0 = immediately), so a client can deploy the new key without downtime.
  */
-export async function rotateCredential(db: PlatformDb, credentialId: string, overlapHours: number): Promise<IssuedCredential & { previous: Credential }> {
+export async function rotateCredential(db: PlatformDb | ProjectDb, credentialId: string, overlapHours: number): Promise<IssuedCredential & { previous: Credential }> {
   if (!Number.isInteger(overlapHours) || overlapHours < 0 || overlapHours > MAX_OVERLAP_HOURS) {
     throw new ApiError('invalid_request', `overlapHours must be an integer from 0 to ${MAX_OVERLAP_HOURS}`)
   }
@@ -84,7 +87,7 @@ export async function rotateCredential(db: PlatformDb, credentialId: string, ove
   return { ...issued, previous }
 }
 
-export async function revoke(db: PlatformDb, credentialId: string): Promise<Credential> {
+export async function revoke(db: PlatformDb | ProjectDb, credentialId: string): Promise<Credential> {
   const existing = await getCredential(db, credentialId, { forUpdate: true })
   if (!existing) throw new ApiError('not_found', 'Credential not found')
   const revoked = await revokeCredential(db, credentialId)

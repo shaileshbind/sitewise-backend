@@ -80,7 +80,7 @@ export type NewCredential = {
   createdBy: string
 }
 
-export async function insertCredential(db: PlatformDb, c: NewCredential): Promise<Credential> {
+export async function insertCredential(db: PlatformDb | ProjectDb, c: NewCredential): Promise<Credential> {
   const { rows } = await db.query<CredentialRow>(
     `INSERT INTO rag_credentials (project_id, kind, lookup_prefix, credential_hash, pepper_version, scopes, label, expires_at, rotated_from, created_by)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
@@ -90,7 +90,7 @@ export async function insertCredential(db: PlatformDb, c: NewCredential): Promis
   return toCredential(rows[0]!)
 }
 
-export async function listCredentials(db: PlatformDb, projectId: string): Promise<Credential[]> {
+export async function listCredentials(db: PlatformDb | ProjectDb, projectId: string): Promise<Credential[]> {
   const { rows } = await db.query<CredentialRow>(
     `SELECT ${COLUMNS} FROM rag_credentials WHERE project_id = $1 ORDER BY created_at DESC, id DESC`,
     [projectId],
@@ -98,7 +98,7 @@ export async function listCredentials(db: PlatformDb, projectId: string): Promis
   return rows.map(toCredential)
 }
 
-export async function getCredential(db: PlatformDb, id: string, opts: { forUpdate?: boolean } = {}): Promise<Credential | null> {
+export async function getCredential(db: PlatformDb | ProjectDb, id: string, opts: { forUpdate?: boolean } = {}): Promise<Credential | null> {
   const { rows } = await db.query<CredentialRow>(
     `SELECT ${COLUMNS} FROM rag_credentials WHERE id = $1 ${opts.forUpdate ? 'FOR UPDATE' : ''}`,
     [id],
@@ -106,7 +106,7 @@ export async function getCredential(db: PlatformDb, id: string, opts: { forUpdat
   return rows[0] ? toCredential(rows[0]) : null
 }
 
-export async function revokeCredential(db: PlatformDb, id: string): Promise<Credential | null> {
+export async function revokeCredential(db: PlatformDb | ProjectDb, id: string): Promise<Credential | null> {
   const { rows } = await db.query<CredentialRow>(
     `UPDATE rag_credentials SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL RETURNING ${COLUMNS}`,
     [id],
@@ -115,7 +115,7 @@ export async function revokeCredential(db: PlatformDb, id: string): Promise<Cred
 }
 
 /** Ends a rotated credential's life at `until` (overlap window). Never extends an earlier end. */
-export async function setOverlapEnd(db: PlatformDb, id: string, until: Date): Promise<void> {
+export async function setOverlapEnd(db: PlatformDb | ProjectDb, id: string, until: Date): Promise<void> {
   await db.query(
     `UPDATE rag_credentials SET overlap_until = least(coalesce(overlap_until, $2), $2) WHERE id = $1 AND revoked_at IS NULL`,
     [id, until],

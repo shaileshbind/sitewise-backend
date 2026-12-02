@@ -13,7 +13,7 @@ import {
   type CrawlJob,
   type CrawlKind,
 } from '../db/repositories/crawl'
-import type { PlatformDb } from '../db/tx'
+import type { PlatformDb, ProjectDb } from '../db/tx'
 import { pageCap } from '../domain/limits'
 import { ApiError } from '../http/errors'
 
@@ -131,7 +131,7 @@ export type CrawlSchedule = {
 }
 
 /** The website's recrawl schedule as the scheduler (maint.schedule-recrawls) sees it. */
-export async function crawlSchedule(db: PlatformDb, projectId: string): Promise<CrawlSchedule> {
+export async function crawlSchedule(db: PlatformDb | ProjectDb, projectId: string): Promise<CrawlSchedule> {
   const website = await getWebsite(db, projectId)
   if (!website) throw new ApiError('not_found', 'Website not found')
   const client = await getClient(db, website.clientId)

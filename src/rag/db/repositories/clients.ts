@@ -1,5 +1,5 @@
 import { effectiveLimits, type LimitOverrides, type Limits } from '../../domain/limits'
-import { ensureClientScope, type PlatformDb, type ProjectDb } from '../tx'
+import { ensureClientScope, type ClientDb, type PlatformDb, type ProjectDb } from '../tx'
 import { toPlan, type Plan } from './plans'
 
 /**
@@ -151,7 +151,7 @@ export async function listClients(db: PlatformDb, f: ClientListFilter): Promise<
   return { items: rows.map(toClient), total: Number(total.rows[0]!.n) }
 }
 
-export async function getClient(db: PlatformDb, clientId: string, opts: { forUpdate?: boolean } = {}): Promise<Client | null> {
+export async function getClient(db: PlatformDb | ProjectDb | ClientDb, clientId: string, opts: { forUpdate?: boolean } = {}): Promise<Client | null> {
   const { rows } = await db.query<ClientRow>(`${SELECT} WHERE c.client_id = $1 ${opts.forUpdate ? 'FOR UPDATE OF c' : ''}`, [clientId])
   return rows[0] ? toClient(rows[0]) : null
 }
@@ -217,7 +217,7 @@ export async function listClientsDueForHardDelete(db: PlatformDb, limit: number)
 }
 
 /** Client-level tables, children first; deleted after every website of the client is gone. */
-export const CLIENT_TABLES_DELETE_ORDER = ['rag_client_usage_counters', 'rag_clients'] as const
+export const CLIENT_TABLES_DELETE_ORDER = ['rag_client_user_links', 'rag_client_sessions', 'rag_client_users', 'rag_client_usage_counters', 'rag_clients'] as const
 
 export async function hardDeleteClientRows(db: PlatformDb, clientId: string): Promise<Record<string, number>> {
   const deleted: Record<string, number> = {}
@@ -271,8 +271,8 @@ export async function markClientSoftAlert(db: ProjectDb, clientId: string, perio
   return (rowCount ?? 0) > 0
 }
 
-/** This month's client counters for the admin views (platform scope). */
-export async function clientMonthUsage(db: PlatformDb, clientId: string, period: string): Promise<{ searches: number; tokens: number }> {
+/** This month's client counters for the admin views (platform scope) and the client's own dashboard (client scope). */
+export async function clientMonthUsage(db: PlatformDb | ClientDb, clientId: string, period: string): Promise<{ searches: number; tokens: number }> {
   const { rows } = await db.query<{ searches: number; tokens: string }>(
     `SELECT searches, tokens::text FROM rag_client_usage_counters WHERE client_id = $1 AND period = $2`,
     [clientId, period],

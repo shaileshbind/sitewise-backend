@@ -1,5 +1,5 @@
 import { actorOf } from '../../tenancy/context'
-import type { AnyDb, PlatformDb, ProjectDb } from '../tx'
+import type { AnyDb, ClientDb, PlatformDb, ProjectDb } from '../tx'
 
 /** Append-only audit trail (rag_audit_logs). Details must never contain secrets, hashes or page content. */
 
@@ -11,7 +11,7 @@ export type AuditEntry = {
   details?: Record<string, unknown>
 }
 
-export type AuditActor = { actorType: 'admin' | 'credential' | 'system' | 'anonymous'; actorId: string | null }
+export type AuditActor = { actorType: 'admin' | 'credential' | 'system' | 'anonymous' | 'client_user'; actorId: string | null }
 export type AuditMeta = { requestId: string | null; ip: string | null }
 
 export async function appendAudit(db: AnyDb, actor: AuditActor, meta: AuditMeta, entry: AuditEntry): Promise<void> {
@@ -46,7 +46,7 @@ export function changedValues<T extends object>(before: T, after: T, fields: rea
   return out
 }
 
-export function audit(db: PlatformDb | ProjectDb, entry: AuditEntry): Promise<void> {
+export function audit(db: PlatformDb | ProjectDb | ClientDb, entry: AuditEntry): Promise<void> {
   const { actorType, actorId } = actorOf(db.ctx)
   const projectId = db.scope === 'project' ? db.ctx.projectId : entry.projectId
   return appendAudit(db, { actorType, actorId }, db.ctx.meta, { ...entry, projectId })

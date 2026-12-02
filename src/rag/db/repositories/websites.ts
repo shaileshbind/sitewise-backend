@@ -220,7 +220,7 @@ export async function listWebsites(db: PlatformDb, f: WebsiteListFilter): Promis
   return { items: rows.map(toWebsite), total: Number(total.rows[0]!.n) }
 }
 
-export async function getWebsite(db: PlatformDb, projectId: string, opts: { forUpdate?: boolean } = {}): Promise<Website | null> {
+export async function getWebsite(db: PlatformDb | ProjectDb, projectId: string, opts: { forUpdate?: boolean } = {}): Promise<Website | null> {
   const { rows } = await db.query<WebsiteRow>(`${selectFrom('rag_websites')} WHERE w.project_id = $1 ${opts.forUpdate ? 'FOR UPDATE OF w' : ''}`, [projectId])
   return rows[0] ? toWebsite(rows[0]) : null
 }
@@ -252,7 +252,7 @@ const PATCH_COLUMNS: Record<keyof WebsitePatch, string> = {
   storeAnswers: 'store_answers',
 }
 
-export async function updateWebsite(db: PlatformDb, projectId: string, patch: WebsitePatch): Promise<Website | null> {
+export async function updateWebsite(db: PlatformDb | ProjectDb, projectId: string, patch: WebsitePatch): Promise<Website | null> {
   const sets: string[] = []
   const values: unknown[] = [projectId]
   for (const [key, value] of Object.entries(patch) as [keyof WebsitePatch, unknown][]) {

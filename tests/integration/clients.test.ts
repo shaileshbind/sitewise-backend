@@ -31,6 +31,15 @@ const auth = (secret: string) => resolveCredential({ authorization: `Bearer ${se
 const planId = async (code: string) => (await withPlatformTx(adminCtx(), (db) => getPlanByCode(db, code)))!.id
 
 describe('migration from v1 data', () => {
+  /**
+   * Takes down every step after v2-clients, newest first, as Payload does before it can take a migration down.
+   * Later steps may depend on v2 objects (Phase 11's client read policy uses rag_websites.client_id).
+   */
+  const downLaterSteps = async () => {
+    const steps = RAG_SCHEMA_STEPS.slice(RAG_SCHEMA_STEPS.findIndex((s) => s.name === 'v2-clients') + 1)
+    for (const step of steps.reverse()) await getPool().query(step.down)
+  }
+
   /** Columns, constraints, indexes and policies of every rag_* relation: equal signatures mean the same schema. */
   const signature = async () =>
     (
@@ -46,6 +55,7 @@ describe('migration from v1 data', () => {
 
   it('turns each v1 client into a website with its own client; down and up again are lossless', async () => {
     await resetSchema()
+    await downLaterSteps()
     const v2 = RAG_SCHEMA_STEPS.find((s) => s.name === 'v2-clients')!
     await getPool().query(v2.down)
     const v1Signature = await signature()
@@ -84,6 +94,7 @@ describe('migration from v1 data', () => {
 
   it('down is a no-op on a database without the v2 tables', async () => {
     await resetSchema()
+    await downLaterSteps()
     await getPool().query(RAG_SCHEMA_STEPS.find((s) => s.name === 'v2-clients')!.down)
     const again = await getPool().query(RAG_SCHEMA_STEPS.find((s) => s.name === 'v2-clients')!.down)
     expect(again).toBeTruthy()

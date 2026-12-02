@@ -13,6 +13,7 @@ import * as migration_20261130_150000_rag_v2_analytics from './20261130_150000_r
 import * as migration_20261130_180000_rag_v2_hardening from './20261130_180000_rag_v2_hardening';
 import * as migration_20261130_210000_rag_v2_rendering from './20261130_210000_rag_v2_rendering';
 import * as migration_20261130_230000_rag_v2_conversations from './20261130_230000_rag_v2_conversations';
+import * as migration_20261202_090000_rag_v2_client_logins from './20261202_090000_rag_v2_client_logins';
 
 export const migrations = [
   {
@@ -89,5 +90,10 @@ export const migrations = [
     up: migration_20261130_230000_rag_v2_conversations.up,
     down: migration_20261130_230000_rag_v2_conversations.down,
     name: '20261130_230000_rag_v2_conversations'
+  },
+  {
+    up: migration_20261202_090000_rag_v2_client_logins.up,
+    down: migration_20261202_090000_rag_v2_client_logins.down,
+    name: '20261202_090000_rag_v2_client_logins'
   },
 ];
