@@ -46,7 +46,8 @@ describe('conversation tokens', () => {
     const c = twoTurns()
     const token = sealConversation(SITE, c, T0 + 60)
     expect(token).toMatch(/^cv1\.[A-Za-z0-9_-]+$/)
-    expect(token).not.toContain('XJ')
+    // Whole words only: two letters such as 'XJ' turn up in random base64url text by chance (about 1 run in 12).
+    expect(token).not.toMatch(/XJ-9000|warranty/i)
     expect(Buffer.from(token.slice(4), 'base64url').toString('latin1')).not.toMatch(/warranty|XJ-9000/i)
     expect(openConversation(SITE, token, T0 + 120)).toEqual(c)
     expect(c.turn).toBe(2)
