@@ -1,6 +1,6 @@
 import { type SearchResult } from './types';
 export { AISearchError } from './types';
-export type { SearchResult, Source, Usage } from './types';
+export type { Conversation, SearchResult, Source, Usage } from './types';
 /**
  * Server SDK for Node ≥ 18 (PLAN_V2 §12): mint access tokens for your pages, search from your backend, read this
  * month's usage, and tell the platform about changed pages (signed site webhooks). Keep the secret key and the
@@ -71,7 +71,10 @@ export declare class AISearchServer {
         origin?: string;
         subject?: string;
     }): Promise<AccessToken>;
-    search(query: string): Promise<SearchResult>;
+    /** One answer; pass the previous answer's `conversation.token` for a follow-up. */
+    search(query: string, opts?: {
+        conversation?: string;
+    }): Promise<SearchResult>;
     usage(): Promise<UsageReport>;
     /**
      * Reports created, updated or deleted pages, signed with the webhook secret. The platform fetches each page

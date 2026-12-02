@@ -69,8 +69,9 @@ var AISearchServer = class {
   createAccessToken(o = {}) {
     return this.#call("POST", "/api/v1/auth/token", o);
   }
-  search(query) {
-    return this.#call("POST", "/api/v1/search", { query });
+  /** One answer; pass the previous answer's `conversation.token` for a follow-up. */
+  search(query, opts = {}) {
+    return this.#call("POST", "/api/v1/search", { query, ...opts.conversation ? { conversation: opts.conversation } : {} });
   }
   usage() {
     return this.#call("GET", "/api/v1/usage");

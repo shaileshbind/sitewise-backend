@@ -7,11 +7,26 @@ export type Source = {
     snippet: string;
     similarity: number | null;
 };
-/** Tokens of the answer model as the provider reported them. */
+/** Tokens of the answer model as the provider reported them (for a follow-up, with its question rewrite). */
 export type Usage = {
     inputTokens: number;
     outputTokens: number;
     estimated: boolean;
+};
+/**
+ * The conversation an answer belongs to. Send `token` as the `conversation` option of the next question to ask a
+ * follow-up ("and how much is it?"). It is sealed by the platform, works only on this website and expires 30 minutes
+ * after the last answer; then the platform answers `conversation_expired` and a new conversation starts.
+ */
+export type Conversation = {
+    id: string;
+    turn: number;
+    token: string;
+};
+export type SearchOptions = {
+    signal?: AbortSignal;
+    /** The previous answer's `conversation.token`, to ask a follow-up. */
+    conversation?: string;
 };
 export type SearchResult = {
     requestId: string;
@@ -21,6 +36,7 @@ export type SearchResult = {
     insufficientContext: boolean;
     sources: Source[];
     usage: Usage;
+    conversation: Conversation;
 };
 export type WidgetSettings = {
     assistantName: string;

@@ -89,6 +89,7 @@ function originOf(baseUrl) {
 }
 
 // src/browser.ts
+var searchBody = (query, opts, stream = false) => JSON.stringify({ query, ...stream ? { stream: true } : {}, ...opts.conversation ? { conversation: opts.conversation } : {} });
 var TOKEN_REFRESH_MARGIN_MS = 6e4;
 var _base, _fetch, _siteKey, _getToken, _token, _renewing, _AISearch_instances, credential_fn, send_fn;
 var AISearch = class {
@@ -114,9 +115,9 @@ var AISearch = class {
   async config() {
     return (await __privateMethod(this, _AISearch_instances, send_fn).call(this, "/api/v1/config", { method: "GET" })).json();
   }
-  /** One answer with its sources. */
+  /** One answer with its sources. Pass the previous answer's `conversation.token` as `conversation` for a follow-up. */
   async search(query, opts = {}) {
-    const res = await __privateMethod(this, _AISearch_instances, send_fn).call(this, "/api/v1/search", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query }), signal: opts.signal });
+    const res = await __privateMethod(this, _AISearch_instances, send_fn).call(this, "/api/v1/search", { method: "POST", headers: { "content-type": "application/json" }, body: searchBody(query, opts), signal: opts.signal });
     return res.json();
   }
   /**
@@ -127,7 +128,7 @@ var AISearch = class {
     const res = await __privateMethod(this, _AISearch_instances, send_fn).call(this, "/api/v1/search", {
       method: "POST",
       headers: { "content-type": "application/json", accept: "text/event-stream" },
-      body: JSON.stringify({ query, stream: true }),
+      body: searchBody(query, opts, true),
       signal: opts.signal
     });
     if (!res.headers.get("content-type")?.startsWith("text/event-stream") || !res.body) {
@@ -151,7 +152,14 @@ var AISearch = class {
         const e = d.error;
         throw new AISearchError(e.code, e.message, 200, e.requestId ?? null);
       } else if (event === "done") {
-        return { requestId: d.requestId, answer, insufficientContext: d.insufficientContext, sources, usage: d.usage };
+        return {
+          requestId: d.requestId,
+          answer,
+          insufficientContext: d.insufficientContext,
+          sources,
+          usage: d.usage,
+          conversation: d.conversation
+        };
       }
     }
     throw new AISearchError("stream_closed", "The answer stream ended early", 200, res.headers.get("x-request-id"));

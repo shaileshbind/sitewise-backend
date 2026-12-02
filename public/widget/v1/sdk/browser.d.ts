@@ -1,6 +1,6 @@
-import { type PublicConfig, type SearchResult, type StreamHandlers } from './types';
+import { type PublicConfig, type SearchOptions, type SearchResult, type StreamHandlers } from './types';
 export { AISearchError } from './types';
-export type { PublicConfig, SearchResult, Source, StreamHandlers, Usage, WidgetSettings } from './types';
+export type { Conversation, PublicConfig, SearchOptions, SearchResult, Source, StreamHandlers, Usage, WidgetSettings } from './types';
 /**
  * Browser SDK (PLAN_V2 §12). Uses either a publishable site key (rag_pk_…, only from the website's allowed origins)
  * or short-lived access tokens from the site's own backend. A secret key (rag_sk_…) is refused: it must never be in
@@ -25,17 +25,13 @@ export declare class AISearch {
     constructor(o: AISearchOptions);
     /** The website's public widget settings. */
     config(): Promise<PublicConfig>;
-    /** One answer with its sources. */
-    search(query: string, opts?: {
-        signal?: AbortSignal;
-    }): Promise<SearchResult>;
+    /** One answer with its sources. Pass the previous answer's `conversation.token` as `conversation` for a follow-up. */
+    search(query: string, opts?: SearchOptions): Promise<SearchResult>;
     /**
      * The same answer, streamed: progress, then the checked answer in pieces, then sources. Resolves with the full
      * result; rejects with AISearchError (also for an error that arrives after the stream opened).
      */
-    searchStream(query: string, handlers?: StreamHandlers, opts?: {
-        signal?: AbortSignal;
-    }): Promise<SearchResult>;
+    searchStream(query: string, handlers?: StreamHandlers, opts?: SearchOptions): Promise<SearchResult>;
     /** Rates an answer (one rating per answer; the last one counts). */
     feedback(requestId: string, rating: 'up' | 'down', comment?: string): Promise<void>;
 }
