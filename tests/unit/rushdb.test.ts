@@ -36,12 +36,12 @@ describe('RushDB client', () => {
     await expect(busy.execute('s', {})).rejects.toMatchObject({ name: 'RushDbError', status: 503, code: 'unavailable', retryable: true })
     const denied = createRushDbClient({ url: 'http://x', token: 't' }, fakeFetch({ status: 401, body: { error: 'unauthorized' } }).impl)
     await expect(denied.execute('s', {})).rejects.toMatchObject({ status: 401, code: 'unauthorized', retryable: false })
-    const down = createRushDbClient({ url: 'http://x', token: 'tok-SECRET-123' }, fakeFetch(new TypeError('fetch failed')).impl)
+    const down = createRushDbClient({ url: 'http://x', token: 'placeholder' }, fakeFetch(new TypeError('fetch failed')).impl)
     const err = await down.execute('s', {}).catch((e: unknown) => e)
     expect(err).toBeInstanceOf(RushDbError)
     expect(err).toMatchObject({ code: 'unreachable', retryable: true })
     // The token never appears in an error.
-    expect(String((err as Error).message)).not.toContain('SECRET')
+    expect(String((err as Error).message)).not.toContain('placeholder')
   })
 
   it('indexes title, heading and text together for BM25', () => {
