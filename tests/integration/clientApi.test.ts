@@ -247,7 +247,19 @@ describe('streamed answers (SSE)', () => {
     expect(answer.length).toBeGreaterThan(1)
     expect(answer.join('')).toBe('Acme standard shipping takes 3 business days. [c1]')
     expect(ev.find(([e]) => e === 'sources')![1]).toEqual({ sources: [expect.objectContaining({ id: 'c1', url: 'https://acme.example/shipping' })] })
-    expect(ev.at(-1)![1]).toEqual({ requestId: res.headers.get('x-request-id'), insufficientContext: false, usage: { inputTokens: 100, outputTokens: 20, estimated: false } })
+    expect(ev.at(-1)![1]).toEqual({
+      requestId: res.headers.get('x-request-id'),
+      insufficientContext: false,
+      usage: { inputTokens: 100, outputTokens: 20, estimated: false },
+      conversation: { id: expect.any(String), turn: 1, token: expect.stringMatching(/^cv1\./) },
+    })
+    // A follow-up streams the same way; an expired conversation is refused before the stream opens.
+    const token = (ev.at(-1)![1] as { conversation: { token: string } }).conversation.token
+    const follow = await post(search, '/api/v1/search', aPublishable, { query: 'And express shipping?', stream: true, conversation: token }, { origin: SHOP })
+    expect(events(await follow.text()).at(-1)![1]).toMatchObject({ conversation: { turn: 2 } })
+    const altered = `${token.slice(0, -6)}${token.endsWith('AAAAAA') ? 'BBBBBB' : 'AAAAAA'}`
+    const expired = await post(search, '/api/v1/search', aPublishable, { query: 'And express?', stream: true, conversation: altered }, { origin: SHOP })
+    expect([expired.status, expired.headers.get('content-type'), expired.headers.get('access-control-allow-origin')]).toEqual([409, 'application/json; charset=utf-8', SHOP])
   })
 
   it('errors before the stream opens are ordinary JSON; after it opens, an error event', async () => {

@@ -49,13 +49,18 @@ export type SearchLog = {
   promptTokens: number | null
   completionTokens: number | null
   latencyMs: number
+  /** The conversation this question belongs to (ADR-065) and its turn, 1 for a first question. */
+  conversationId?: string | null
+  turn?: number | null
+  /** A follow-up's question as rewritten for the search, redacted like the question. */
+  standaloneQueryRedacted?: string | null
 }
 
 export async function insertSearchLog(db: ProjectDb, l: SearchLog): Promise<void> {
   await db.query(
     `INSERT INTO rag_search_logs (project_id, request_id, credential_id, channel, status, error_code, query_redacted, answer, retrieved,
-                                  grounded, model, prompt_tokens, completion_tokens, latency_ms)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+                                  grounded, model, prompt_tokens, completion_tokens, latency_ms, conversation_id, turn, standalone_query_redacted)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
     [
       db.ctx.projectId,
       l.requestId,
@@ -71,6 +76,9 @@ export async function insertSearchLog(db: ProjectDb, l: SearchLog): Promise<void
       l.promptTokens,
       l.completionTokens,
       l.latencyMs,
+      l.conversationId ?? null,
+      l.turn ?? null,
+      l.standaloneQueryRedacted ?? null,
     ],
   )
 }

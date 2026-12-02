@@ -1,8 +1,11 @@
+import { z } from 'zod'
+
 import { reserveQueryEmbedBudget } from '../ai/budget'
-import { ChatError, chatProviderFor, reserveChatBudget, type ChatResult } from '../ai/chat'
+import { ChatError, chatProviderFor, reserveChatBudget, type ChatProvider, type ChatResult } from '../ai/chat'
 import { embedQueryWithUsage, EmbeddingError } from '../ai/embeddings'
 import { embeddingProviderFor, ProviderUnavailableError } from '../ai/registry'
 import { estimateTokens } from '../chunking/chunker'
+import { newConversation, sealConversation, withTurn, type Conversation, type ConversationRef, type Turn } from '../conversation/state'
 import { appendAudit } from '../db/repositories/audit'
 import { getSpace, recordUsage, type UsageVia } from '../db/repositories/chunks'
 import { addClientUsage, getClientUsage, getOwnClient, markClientSoftAlert, type Client } from '../db/repositories/clients'
@@ -17,7 +20,7 @@ import type { ProjectContext } from '../tenancy/context'
 import { finaliseAnswer, NO_ANSWER, type Citation } from './answer'
 import { projectTextConfigs, selectChunks, type RetrievedChunk } from './hybrid'
 import { searchProvider } from './provider'
-import { ANSWER_JSON_SCHEMA, buildContext, systemPrompt, userPrompt } from './prompt'
+import { ANSWER_JSON_SCHEMA, buildContext, REWRITE_JSON_SCHEMA, REWRITE_SYSTEM_PROMPT, rewritePrompt, systemPrompt, userPrompt } from './prompt'
 import { redactQuery } from './redact'
 
 /**
@@ -40,12 +43,17 @@ export type SearchOptions = {
   signal?: AbortSignal
   /** The kind of credential behind an API search (usage records); defaults to secret for the API, playground otherwise. */
   via?: Exclude<UsageVia, 'indexing'>
+  /** An opened conversation this question follows up (ADR-065); without one, a new conversation starts. */
+  conversation?: Conversation
 }
 
 /** Who a search's AI usage is recorded against. */
 export type UsageAttribution = { via: Exclude<UsageVia, 'indexing'>; credentialId: string | null }
 
-/** Tokens of the answer model as the provider reported them; the query embedding (a few tokens) isn't included. */
+/**
+ * Tokens of the answer model as the provider reported them, including a follow-up's question rewrite; the query
+ * embedding (a few tokens) isn't included.
+ */
 export type SearchUsage = { inputTokens: number; outputTokens: number; estimated: boolean }
 
 export type RetrievedForDebug = { id: string; chunkId: string; documentId: string; title: string | null; url: string; similarity: number | null; keywordRank: number | null; rrf: number; snippet: string }
@@ -55,16 +63,32 @@ export type SearchResult = {
   grounded: boolean
   citations: Citation[]
   usage: SearchUsage
-  debug?: { retrieved: RetrievedForDebug[]; model: string | null; promptTokens: number; completionTokens: number; threshold: number | null; topSimilarity: number | null }
+  /** Send `conversation.token` with the next question to ask a follow-up. */
+  conversation: ConversationRef
+  debug?: {
+    retrieved: RetrievedForDebug[]
+    model: string | null
+    promptTokens: number
+    completionTokens: number
+    threshold: number | null
+    topSimilarity: number | null
+    /** A follow-up's question as rewritten for the search, or null. */
+    standaloneQuery: string | null
+  }
 }
 
-/** Query validation (step 2): type, Unicode normalisation, control characters, length. */
-export function cleanQuery(raw: string): string {
-  const q = raw
+/** Unicode normalisation, control and invisible characters removed, whitespace collapsed. */
+export function normaliseQueryText(raw: string): string {
+  return raw
     .normalize('NFC')
     .replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F​-‏‪-‮⁠-⁤⁦-⁩﻿]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
+}
+
+/** Query validation (step 2): type, Unicode normalisation, control characters, length. */
+export function cleanQuery(raw: string): string {
+  const q = normaliseQueryText(raw)
   if (!q) throw new ApiError('invalid_request', 'query must not be empty')
   if (q.length > MAX_QUERY_CHARS) throw new ApiError('invalid_request', `query must be at most ${MAX_QUERY_CHARS} characters`)
   return q
@@ -194,6 +218,61 @@ export async function retrieveForQuery(ctx: ProjectContext, client: Website, que
   return { retrieved, selected, threshold, topSimilarity, meetsThreshold, queryTokens }
 }
 
+type Spent = { promptTokens: number; completionTokens: number }
+type Rewrite = Spent & { query: string; rewritten: boolean }
+
+const rewriteOutput = z.object({ question: z.string().max(5_000) })
+
+/** The earlier question and this one, searched together (the rewrite's fallback); the start is cut to fit. */
+const joinQuestions = (earlier: string, question: string) => normaliseQueryText(`${earlier} ${question}`).slice(-MAX_QUERY_CHARS).trim()
+
+/**
+ * A follow-up's standalone search question (ADR-065): one short call to the answer model resolves "it", "that one"
+ * and so on from the earlier turns. The result is only used to search. If the call can't be made (budget, provider)
+ * or gives nothing usable, the earlier question and this one are searched together: a follow-up never fails because
+ * of its rewrite. Tokens are recorded and metered like an answer's.
+ */
+async function rewriteFollowUp(
+  ctx: ProjectContext,
+  chatFor: () => ChatProvider,
+  clientId: string,
+  question: string,
+  history: readonly Turn[],
+  attribution: UsageAttribution,
+  signal?: AbortSignal,
+): Promise<Rewrite> {
+  const last = history[history.length - 1]!
+  const fallback = (spent: Spent = { promptTokens: 0, completionTokens: 0 }): Rewrite => ({ query: joinQuestions(last.s ?? last.q, question), ...spent, rewritten: false })
+  let chat: ChatProvider
+  try {
+    chat = chatFor()
+  } catch {
+    return fallback()
+  }
+  const record = (spent: Spent) =>
+    withProjectTx(ctx, (db) =>
+      recordUsage(db, { kind: 'rewrite_query', provider: chat.provider, model: chat.model, requests: 1, inputTokens: spent.promptTokens, outputTokens: spent.completionTokens, ...attribution }),
+    )
+  if (!(await reserveChatBudget(clientId)).ok) return fallback()
+  let res: ChatResult
+  try {
+    res = await chat.generate({ system: REWRITE_SYSTEM_PROMPT, user: rewritePrompt(question, history), temperature: 0, maxOutputTokens: 256, jsonSchema: REWRITE_JSON_SCHEMA, signal })
+  } catch (err) {
+    const spent = err instanceof ChatError && err.usage ? err.usage : undefined
+    if (spent) await record(spent)
+    if (!(err instanceof EmbeddingError) && !(err instanceof ProviderUnavailableError) && !signal?.aborted) log.error('question rewrite failed', { projectId: ctx.projectId, err })
+    return fallback(spent)
+  }
+  const spent = { promptTokens: res.promptTokens, completionTokens: res.completionTokens }
+  await record(spent)
+  try {
+    const rewritten = normaliseQueryText(rewriteOutput.parse(JSON.parse(res.text)).question).slice(0, MAX_QUERY_CHARS).trim()
+    return rewritten ? { query: rewritten, ...spent, rewritten: true } : fallback(spent)
+  } catch {
+    return fallback(spent)
+  }
+}
+
 export async function runSearch(ctx: ProjectContext, rawQuery: string, o: SearchOptions): Promise<SearchResult> {
   const started = Date.now()
   const query = cleanQuery(rawQuery)
@@ -203,11 +282,24 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
   if (!client || !owner || (o.channel === 'api' ? !canServe(client) : isBeingDeleted(client))) throw new ApiError('client_inactive', 'This site is not active.')
   if (o.channel === 'api') await checkQuota(ctx, client, owner)
 
+  // A follow-up continues its conversation; any other question starts one (ADR-065).
+  const convo = o.conversation ?? newConversation()
+  const history = convo.history
+  /** A follow-up's question as the model rewrote it for the search: logged and kept in the history. */
+  let standalone: string | null = null
+  let rewrite: Spent = { promptTokens: 0, completionTokens: 0 }
+
   let selected: RetrievedChunk[] = []
   let chat: ChatResult | null = null
   let model: string | null = null
   let tokens = 0
-  const finish = async (result: SearchResult, status: 'answered' | 'no_answer' | 'error', errorCode?: string) => {
+  // A model the client's plan no longer includes falls back to the platform default. Created when first needed.
+  const aiConfig = chatModelAllowed(owner.limits, client.aiConfig.chatModel) ? client.aiConfig : { ...client.aiConfig, chatModel: undefined }
+  let chatProvider: ChatProvider | null = null
+  const chatFor = () => (chatProvider ??= chatProviderFor(aiConfig))
+
+  const finish = async (result: Omit<SearchResult, 'conversation'>, status: 'answered' | 'no_answer' | 'error', errorCode?: string): Promise<SearchResult> => {
+    const spentAny = chat !== null || rewrite.promptTokens + rewrite.completionTokens > 0
     await withProjectTx(ctx, (db) =>
       insertSearchLog(db, {
         requestId: o.requestId,
@@ -220,27 +312,46 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
         retrieved: selected.map((c) => ({ chunkId: c.chunkId, similarity: c.similarity, rrf: c.rrf })),
         grounded: status === 'error' ? null : result.grounded,
         model,
-        promptTokens: chat?.promptTokens ?? null,
-        completionTokens: chat?.completionTokens ?? null,
+        promptTokens: spentAny ? (chat?.promptTokens ?? 0) + rewrite.promptTokens : null,
+        completionTokens: spentAny ? (chat?.completionTokens ?? 0) + rewrite.completionTokens : null,
         latencyMs: Date.now() - started,
+        conversationId: convo.id,
+        turn: convo.turn + 1,
+        standaloneQueryRedacted: standalone ? redactQuery(standalone) : null,
       }),
     ).catch((err: unknown) => log.error('search log failed', { requestId: o.requestId, err }))
     // Failed searches don't count against the client's request quota; tokens already spent are still metered.
     const countRequest = o.channel === 'api' && status !== 'error'
     if (countRequest || tokens > 0) await meter(ctx, client, owner, tokens, countRequest)
-    return result
+    // The conversation after this turn, sealed for the caller to send with its next question.
+    const next = status === 'error' ? convo : withTurn(convo, { q: query, a: result.answer, s: standalone ?? undefined })
+    return { ...result, conversation: { id: next.id, turn: next.turn, token: sealConversation(ctx.projectId, next) } }
   }
 
-  const noUsage: SearchUsage = { inputTokens: 0, outputTokens: 0, estimated: false }
+  /** Answer-model tokens of this search: the answer's and a follow-up's rewrite. */
+  const usageWith = (answer: Spent | null): SearchUsage => ({
+    inputTokens: (answer?.promptTokens ?? 0) + rewrite.promptTokens,
+    outputTokens: (answer?.completionTokens ?? 0) + rewrite.completionTokens,
+    estimated: false,
+  })
   const attribution: UsageAttribution = { via: o.via ?? (o.channel === 'playground' ? 'playground' : 'secret'), credentialId: o.credentialId ?? null }
   try {
-    // 3–5. Embed the query, hybrid retrieval, dedupe, per-document cap, threshold.
+    // 3–5. Embed the query (for a follow-up, its standalone version), hybrid retrieval, dedupe, per-document cap, threshold.
     o.onStage?.('retrieving')
-    const r = await retrieveForQuery(ctx, client, query, attribution)
+    let searchQuery = query
+    if (history.length) {
+      const rw = await rewriteFollowUp(ctx, chatFor, client.clientId, query, history, attribution, o.signal)
+      rewrite = { promptTokens: rw.promptTokens, completionTokens: rw.completionTokens }
+      tokens += rw.promptTokens + rw.completionTokens
+      if (rw.promptTokens + rw.completionTokens > 0) model = chatFor().model
+      searchQuery = rw.query
+      if (rw.rewritten) standalone = rw.query
+    }
+    const r = await retrieveForQuery(ctx, client, searchQuery, attribution)
     selected = r.selected
     tokens += r.queryTokens
     const { threshold, topSimilarity, meetsThreshold } = r
-    const debugBase = { threshold, topSimilarity }
+    const debugBase = { threshold, topSimilarity, standaloneQuery: history.length ? searchQuery : null }
 
     // 6. Build the context (labelled c1…cN within the token budget).
     const context = buildContext(selected)
@@ -259,15 +370,13 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
 
     // Nothing relevant: answer "not enough information" without spending a generation call.
     if (context.sources.length === 0 || !meetsThreshold) {
-      const result: SearchResult = { answer: NO_ANSWER, grounded: false, citations: [], usage: noUsage }
+      const result: Omit<SearchResult, 'conversation'> = { answer: NO_ANSWER, grounded: false, citations: [], usage: usageWith(null) }
       if (o.includeDebug) result.debug = { retrieved: debugRetrieved(), model: null, promptTokens: 0, completionTokens: 0, ...debugBase }
       return await finish(result, 'no_answer')
     }
 
     // 7. Generate, then validate citations and sanitise.
-    // A model the client's plan no longer includes falls back to the platform default.
-    const aiConfig = chatModelAllowed(owner.limits, client.aiConfig.chatModel) ? client.aiConfig : { ...client.aiConfig, chatModel: undefined }
-    const chatProvider = chatProviderFor(aiConfig)
+    const chatProvider = chatFor()
     model = chatProvider.model
     const chatBudget = await reserveChatBudget(client.clientId)
     if (!chatBudget.ok) throw unavailable(chatBudget.retryAfterSeconds)
@@ -275,8 +384,8 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
     o.onStage?.('generating')
     try {
       chat = await chatProvider.generate({
-        system: systemPrompt({ siteName: client.name, maxAnswerWords: Math.round(maxAnswerTokens * 0.75), extraInstructions: client.aiConfig.extraInstructions }),
-        user: userPrompt(context.text, query),
+        system: systemPrompt({ siteName: client.name, maxAnswerWords: Math.round(maxAnswerTokens * 0.75), extraInstructions: client.aiConfig.extraInstructions, followUp: history.length > 0 }),
+        user: userPrompt(context.text, query, history),
         temperature: client.aiConfig.temperature ?? 0.2,
         maxOutputTokens: Math.max(1024, maxAnswerTokens * 4),
         jsonSchema: ANSWER_JSON_SCHEMA,
@@ -306,7 +415,7 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
       }),
     )
     const final = finaliseAnswer(chat.text, context.sources, { maxChars: maxAnswerTokens * 6, meetsThreshold })
-    const result: SearchResult = { ...final, usage: { inputTokens: chat.promptTokens, outputTokens: chat.completionTokens, estimated: false } }
+    const result: Omit<SearchResult, 'conversation'> = { ...final, usage: usageWith(chat) }
     if (o.includeDebug) result.debug = { retrieved: debugRetrieved(), model, promptTokens: chat.promptTokens, completionTokens: chat.completionTokens, ...debugBase }
     return await finish(result, final.grounded ? 'answered' : 'no_answer')
   } catch (err) {
@@ -319,7 +428,7 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
     if (!(err instanceof ApiError) && !(err instanceof ProviderUnavailableError) && !(err instanceof EmbeddingError)) {
       log.error('search failed', { requestId: o.requestId, projectId: ctx.projectId, err })
     }
-    await finish({ answer: '', grounded: false, citations: [], usage: noUsage }, 'error', apiErr.code)
+    await finish({ answer: '', grounded: false, citations: [], usage: usageWith(chat) }, 'error', apiErr.code)
     throw apiErr
   }
 }

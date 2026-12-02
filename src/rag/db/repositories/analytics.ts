@@ -179,16 +179,17 @@ export type QuestionRow = { question: string; asked: number; answered: number; n
 
 /**
  * Most-asked and unanswered questions for one website, from the redacted search logs (so only within log
- * retention). Questions are grouped case- and whitespace-insensitively; errors and the admin playground are left out.
+ * retention). Questions are grouped case- and whitespace-insensitively, a follow-up by its standalone version (so "and
+ * the price?" counts with the question it stands for); errors and the admin playground are left out.
  */
 export async function websiteQuestions(db: PlatformDb, projectId: string, days: number, limit = 25): Promise<{ top: QuestionRow[]; unanswered: QuestionRow[] }> {
-  const base = `SELECT min(l.query_redacted) AS question, count(*)::int AS asked,
+  const base = `SELECT min(coalesce(l.standalone_query_redacted, l.query_redacted)) AS question, count(*)::int AS asked,
       count(*) FILTER (WHERE l.status = 'answered')::int AS answered, count(*) FILTER (WHERE l.status = 'no_answer')::int AS no_answer,
       count(f.rating) FILTER (WHERE f.rating = -1)::int AS disliked, max(l.created_at) AS last_asked_at
     FROM rag_search_logs l LEFT JOIN rag_search_feedback f ON f.project_id = l.project_id AND f.request_id = l.request_id
     WHERE l.project_id = $1 AND l.created_at >= now() - make_interval(days => $2) AND l.query_redacted IS NOT NULL
       AND l.status <> 'error' AND l.channel <> 'playground'
-    GROUP BY lower(regexp_replace(btrim(l.query_redacted), '\\s+', ' ', 'g'))`
+    GROUP BY lower(regexp_replace(btrim(coalesce(l.standalone_query_redacted, l.query_redacted)), '\\s+', ' ', 'g'))`
   type Row = { question: string; asked: number; answered: number; no_answer: number; disliked: number; last_asked_at: Date }
   const map = (r: Row): QuestionRow => ({
     question: r.question,

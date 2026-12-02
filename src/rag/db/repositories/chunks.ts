@@ -299,7 +299,7 @@ export type UsageVia = 'secret' | 'publishable' | 'token' | 'playground' | 'inde
 export async function recordUsage(
   db: ProjectDb,
   u: {
-    kind: 'embed_document' | 'embed_query' | 'generate'
+    kind: 'embed_document' | 'embed_query' | 'generate' | 'rewrite_query'
     provider: string
     model: string
     requests: number

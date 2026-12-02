@@ -15,6 +15,7 @@ import { withPlatformTx, withProjectTx } from '@/rag/db/tx'
 import { hybridSql } from '@/rag/retrieval/hybrid'
 import { NO_ANSWER } from '@/rag/retrieval/answer'
 import { runSearch } from '@/rag/retrieval/search'
+import { newConversation, sealConversation, withTurn } from '@/rag/conversation/state'
 import { runRetention } from '@/rag/jobs/maintenance'
 import { createProjectContext } from '@/rag/tenancy/context'
 
@@ -32,14 +33,25 @@ const prompts: ChatRequest[] = []
 const STOP = new Set(['the', 'a', 'an', 'is', 'are', 'how', 'what', 'does', 'do', 'of', 'to', 'in', 'for', 'and', 'on', 'it', 'long', 'much', 'which'])
 const words = (t: string) => new Set((t.toLowerCase().match(/[\p{L}\p{N}-]+/gu) ?? []).filter((w) => !STOP.has(w)))
 
-/** Picks the source sharing the most words with the question; declines below two shared words. */
+const lastVisitorLine = (user: string) => [...(/<history>\n([\s\S]*?)\n<\/history>/.exec(user)?.[1] ?? '').matchAll(/^Visitor: (.*)$/gm)].pop()?.[1] ?? null
+
+/**
+ * Picks the source sharing the most words with the question; declines below two shared words. Like a real model, it
+ * reads a follow-up together with the earlier question, and rewrites "it" in a follow-up to what the earlier question
+ * named.
+ */
 const faithfulModel: ChatProvider = {
   provider: 'bedrock',
   model: 'fake-chat',
   async generate(req) {
     prompts.push(req)
     const question = /<question>\n([\s\S]*?)\n<\/question>/.exec(req.user)![1]!
-    const q = words(question)
+    const earlier = lastVisitorLine(req.user)
+    if ('question' in ((req.jsonSchema as { properties?: object }).properties ?? {})) {
+      const subject = /\bthe ([\w-]+ \w+)/i.exec(earlier ?? '')?.[1]
+      return { text: JSON.stringify({ question: subject ? question.replace(/\bit\b/i, `the ${subject}`) : question }), promptTokens: 40, completionTokens: 10 }
+    }
+    const q = words(`${question} ${earlier ?? ''}`)
     let best: { id: string; text: string; score: number } | null = null
     for (const m of req.user.matchAll(/<source id="(c\d+)">\n[\s\S]*?\n---\n([\s\S]*?)\n<\/source>/g)) {
       const score = [...words(m[2]!)].filter((w) => q.has(w)).length
@@ -101,6 +113,7 @@ async function search(key: string | null, query: unknown, headers: Record<string
       insufficientContext?: boolean
       sources?: { id: string; pageId: string; url: string; title: string; similarity: number | null }[]
       usage?: { inputTokens: number; outputTokens: number; estimated: boolean }
+      conversation?: { id: string; turn: number; token: string }
       error?: { code: string }
     },
   }
@@ -179,7 +192,7 @@ describe('no-answer behaviour', () => {
   it('declines when the content has no answer, and never invents a citation', async () => {
     const r = await search(aSecret, 'Who founded the company and when?')
     // The model was asked and declined: its tokens are reported.
-    expect(r.body).toEqual({ requestId: expect.any(String), answer: NO_ANSWER, insufficientContext: true, sources: [], usage: { inputTokens: 100, outputTokens: 20, estimated: false } })
+    expect(r.body).toEqual({ requestId: expect.any(String), answer: NO_ANSWER, insufficientContext: true, sources: [], usage: { inputTokens: 100, outputTokens: 20, estimated: false }, conversation: expect.objectContaining({ turn: 1 }) })
   })
 
   it('below the calibrated threshold, it answers "not enough information" without calling the model', async () => {
@@ -462,3 +475,102 @@ describe('client-level status and quotas (v2)', () => {
     expect(playground.grounded).toBe(true)
   })
 })
+
+describe('conversations (follow-up questions)', () => {
+  const logs = () =>
+    rawAs<{ turn: number; conversation_id: string; standalone_query_redacted: string | null; prompt_tokens: number | null }>(
+      { scope: 'platform' },
+      'SELECT turn, conversation_id::text, standalone_query_redacted, prompt_tokens FROM rag_search_logs WHERE project_id = $1 ORDER BY id',
+      [A],
+    )
+
+  it('a follow-up is understood through its conversation; on its own the same question has no answer', async () => {
+    const first = await search(aSecret, 'How heavy is the XJ-9000 widget?')
+    expect(first.body.conversation).toMatchObject({ turn: 1, token: expect.stringMatching(/^cv1\./) })
+    const alone = await search(aSecret, 'What warranty does it have?')
+    expect(alone.body.insufficientContext).toBe(true)
+
+    prompts.length = 0
+    const follow = await search(aSecret, { query: 'What warranty does it have?', conversation: first.body.conversation!.token })
+    expect(follow.status).toBe(200)
+    expect(follow.body.insufficientContext).toBe(false)
+    expect(follow.body.answer).toMatch(/5 year warranty/)
+    expect(follow.body.sources!.map((s) => s.url)).toEqual(['https://acme.example/widget'])
+    expect(follow.body.conversation).toMatchObject({ id: first.body.conversation!.id, turn: 2 })
+
+    // One rewrite call for the search, then the answer with the earlier turn as history (never as a source).
+    expect(prompts).toHaveLength(2)
+    expect(prompts[0]!.system).toContain('standalone search question')
+    expect(prompts[0]!.user).toContain('Visitor: How heavy is the XJ-9000 widget?')
+    expect(prompts[1]!.system).toMatch(/7\. The <history> block/)
+    const history = /<history>\n([\s\S]*?)\n<\/history>/.exec(prompts[1]!.user)![1]!
+    expect(history.split('\n')).toEqual(['Visitor: How heavy is the XJ-9000 widget?', expect.stringMatching(/^Assistant: .*2 kilograms/)])
+    expect(history).not.toMatch(/\[c\d\]/)
+    // The rewrite's tokens count with the answer's: in the response, the usage records and the logs.
+    expect(follow.body.usage).toEqual({ inputTokens: 140, outputTokens: 30, estimated: false })
+    const rewrites = await rawAs<{ via: string; input_tokens: number }>({ scope: 'platform' }, `SELECT via, input_tokens FROM rag_usage_events WHERE project_id = $1 AND kind = 'rewrite_query'`, [A])
+    expect(rewrites).toEqual([{ via: 'secret', input_tokens: 40 }])
+
+    const rows = await logs()
+    expect(rows.map((r) => [r.turn, r.standalone_query_redacted])).toEqual([
+      [1, null],
+      [1, null],
+      [2, 'What warranty does the XJ-9000 widget have?'],
+    ])
+    expect(rows[2]!.conversation_id).toBe(first.body.conversation!.id)
+    expect(rows[1]!.conversation_id).not.toBe(first.body.conversation!.id)
+    expect(rows[2]!.prompt_tokens).toBe(140)
+  })
+
+  it('a token works only on its own website; expired or foreign ones are refused before any work, junk is invalid', async () => {
+    const first = await search(aSecret, 'How heavy is the XJ-9000 widget?')
+    const onB = await search(bSecret, { query: 'What warranty does it have?', conversation: first.body.conversation!.token })
+    expect([onB.status, onB.body.error?.code]).toEqual([409, 'conversation_expired'])
+    const old = sealConversation(A, withTurn(newConversation(1_000), { q: 'Old question', a: 'Old answer' }), 1_000)
+    const expired = await search(aSecret, { query: 'What warranty does it have?', conversation: old })
+    expect([expired.status, expired.body.error?.code]).toEqual([409, 'conversation_expired'])
+    const junk = await search(aSecret, { query: 'What warranty does it have?', conversation: 'not a token' })
+    expect([junk.status, junk.body.error?.code]).toEqual([400, 'invalid_request'])
+    expect(await logs()).toHaveLength(1)
+    expect(await rawAs({ scope: 'platform' }, 'SELECT 1 FROM rag_search_logs WHERE project_id = $1', [B])).toEqual([])
+  })
+
+  it('if the rewrite fails, the earlier and new questions are searched together, and its billed tokens still count', async () => {
+    const first = await search(aSecret, 'How heavy is the XJ-9000 widget?')
+    const flaky: ChatProvider = {
+      provider: 'bedrock',
+      model: 'fake-chat',
+      async generate(req) {
+        if ('question' in ((req.jsonSchema as { properties?: object }).properties ?? {})) {
+          throw Object.assign(new ChatError('generation provider refused', false), { usage: { promptTokens: 30, completionTokens: 0 } })
+        }
+        return faithfulModel.generate(req)
+      },
+    }
+    registerChatProvider('bedrock', () => flaky)
+    const follow = await search(aSecret, { query: 'What warranty does it have?', conversation: first.body.conversation!.token })
+    expect(follow.body.insufficientContext).toBe(false)
+    expect(follow.body.sources!.map((s) => s.url)).toEqual(['https://acme.example/widget'])
+    expect(follow.body.usage).toEqual({ inputTokens: 130, outputTokens: 20, estimated: false })
+    expect((await logs()).at(-1)).toMatchObject({ turn: 2, standalone_query_redacted: null })
+    const rewrites = await rawAs<{ input_tokens: number }>({ scope: 'platform' }, `SELECT input_tokens FROM rag_usage_events WHERE project_id = $1 AND kind = 'rewrite_query'`, [A])
+    expect(rewrites).toEqual([{ input_tokens: 30 }])
+  })
+
+  it('only the last three turns travel; the conversation keeps its ID and counts turns', async () => {
+    let token: string | undefined
+    let id: string | undefined
+    for (const q of ['How long does standard shipping take?', 'How much is express shipping?', 'How heavy is the XJ-9000 widget?', 'What warranty does it have?', 'How heavy is it?']) {
+      const r = await search(aSecret, token ? { query: q, conversation: token } : q)
+      expect(r.status).toBe(200)
+      id ??= r.body.conversation!.id
+      expect(r.body.conversation!.id).toBe(id)
+      token = r.body.conversation!.token
+    }
+    expect((await logs()).map((r) => r.turn)).toEqual([1, 2, 3, 4, 5])
+    const lastAnswerPrompt = prompts.at(-1)!.user
+    expect(lastAnswerPrompt).not.toContain('Visitor: How long does standard shipping take?')
+    expect(lastAnswerPrompt).toContain('Visitor: How much is express shipping?')
+  })
+})
+

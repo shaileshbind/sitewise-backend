@@ -7,6 +7,8 @@ export const ERROR_STATUS = {
   origin_not_allowed: 403,
   not_found: 404,
   conflict: 409,
+  /** A follow-up sent with a conversation token that has expired or belongs elsewhere: start a new conversation. */
+  conversation_expired: 409,
   payload_too_large: 413,
   unsupported_media_type: 415,
   rate_limited: 429,
