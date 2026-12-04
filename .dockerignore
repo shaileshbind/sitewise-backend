@@ -1,0 +1,15 @@
+node_modules
+.next
+.git
+.github
+.env
+.env.*
+deploy
+docs
+tests
+coverage
+playwright-report
+test-results
+sdk/node_modules
+.eval
+*.log

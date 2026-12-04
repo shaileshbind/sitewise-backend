@@ -1,0 +1,43 @@
+# HTTPS for both hostnames (certificates from Let's Encrypt, renewed automatically). DEPLOYMENT.md §1: the internet
+# reaches only the backend's public routes and the dashboard's client portal; everything else is for admins, through
+# an SSH tunnel (deploy/README.md).
+{
+	email {$ACME_EMAIL}
+}
+
+(security) {
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	header -Server
+}
+
+{$API_DOMAIN} {
+	import security
+	# The API caps bodies lower per route.
+	request_body {
+		max_size 64KB
+	}
+	@public path /api/v1/* /widget/* /api/health
+	handle @public {
+		# Search streams (text/event-stream) are passed on as they come; they close after 60 s.
+		reverse_proxy backend:3003 {
+			flush_interval -1
+			transport http {
+				read_timeout 70s
+			}
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+
+{$DASHBOARD_DOMAIN} {
+	import security
+	@portal path /portal /portal/* /_next/* /favicon.ico
+	handle @portal {
+		reverse_proxy dashboard:3001
+	}
+	handle {
+		redir /portal 302
+	}
+}
