@@ -1,0 +1,31 @@
+# dependencies
+node_modules/
+
+# builds
+.next/
+dist/
+out/
+*.tsbuildinfo
+next-env.d.ts
+
+# env files: only the placeholder templates are committed
+.env
+.env.*
+!.env.example
+
+# tests and tooling
+coverage/
+playwright-report/
+test-results/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Output of npm run test:load
+load-report*.txt
+
+# Retrieval evaluations (Phase 12): generated questions and raw results come from client content
+.eval/

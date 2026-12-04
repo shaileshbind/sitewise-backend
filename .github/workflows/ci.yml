@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main, 'feat/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run test:unit
+      # The JavaScript rendering tests (ADR-064) run the worker's headless Chromium.
+      - run: npx playwright-core install --with-deps --only-shell chromium
+      # Starts a disposable pgvector container through Testcontainers (Docker is available on ubuntu-latest).
+      - run: npm run test:int
+        env:
+          # Ubuntu 24.04 restricts the unprivileged user namespaces Chromium's sandbox needs; the runner VM is the
+          # boundary here. Production keeps the sandbox on (DEPLOYMENT.md §4).
+          CRAWLER_RENDER_SANDBOX: 'false'
+      - run: npm audit --audit-level=high --omit=dev
+
+  # SDK and widget: types, unit tests, the build the backend serves (must match what is committed), the size budget
+  # and secret scan, and the widget in a real browser against a scripted platform.
+  sdk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdk
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: sdk/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: The committed widget is the build of this source
+        run: git diff --exit-code -- ../public/widget
+      - run: npm run check:bundle
+      # The widget runs on clients' sites: Chromium, Firefox and WebKit (Safari's engine).
+      - run: npx playwright install --with-deps chromium firefox webkit
+      - run: npm run test:e2e
+
+  # The gitleaks CLI (MIT) scans the full history, pinned and checked against the release's published SHA-256.
+  secrets:
+    runs-on: ubuntu-latest
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks
+        run: |
+          curl -fsSLo gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz -C "$RUNNER_TEMP" gitleaks
+      - name: Scan the git history
+        run: $RUNNER_TEMP/gitleaks git --redact --verbose --exit-code 1 .

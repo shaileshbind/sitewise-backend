@@ -1,0 +1,28 @@
+# Local development database: PostgreSQL 18 + pgvector 0.8.1 (same image as the other Payload projects).
+# Host port 5440 so it doesn't clash with other local Postgres instances on 5432/5434.
+#
+# docker/postgres/init.sql creates the application role `rag_app`. It is NOT a superuser and has no BYPASSRLS:
+# superusers skip row-level security, which would silently switch off tenant isolation. The backend's
+# DATABASE_URL must use rag_app, never postgres.
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.1-pg18
+    container_name: rag-ai-search-pg
+    # Localhost only: the postgres superuser skips row-level security, so it must not be reachable from the network.
+    ports:
+      - '127.0.0.1:5440:5432'
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  pgdata:
