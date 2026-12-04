@@ -9,6 +9,10 @@ const nextConfig: NextConfig = {
   poweredByHeader: false,
   // `pg` is a server-only driver; keep it out of the bundle.
   serverExternalPackages: ['pg'],
+  async redirects() {
+    // The backend has no page of its own at `/`; send people to the Payload admin panel.
+    return [{ source: '/', destination: '/admin', permanent: false }]
+  },
   async headers() {
     return [
       {
