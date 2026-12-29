@@ -179,8 +179,10 @@ describe('JavaScript rendering', () => {
     for (const p of ['/private/data.json', '/api/track', '/frame', '/pixel.png', '/popup', '/secret', '/ws']) expect(paths).not.toContain(p)
   })
 
-  it('static (the default) never starts the browser: the empty shell has no readable content', async () => {
+  it('static never starts the browser: the empty shell has no readable content', async () => {
     const A = await createFixtureClient('Spa', `${fx.base('spa.test')}/`)
+    // The default is auto (ADR-070); a site can still turn rendering off.
+    await setRendering(A, 'static')
     const id = await crawl(A)
     await drain(queue, deps({ renderer }))
     expect(await docs(A)).toEqual([])

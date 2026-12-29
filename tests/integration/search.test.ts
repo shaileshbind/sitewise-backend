@@ -13,7 +13,7 @@ import { ensureWebsiteSource } from '@/rag/db/repositories/crawl'
 import { upsertWebsiteDocument } from '@/rag/db/repositories/documents'
 import { withPlatformTx, withProjectTx } from '@/rag/db/tx'
 import { hybridSql } from '@/rag/retrieval/hybrid'
-import { NO_ANSWER } from '@/rag/retrieval/answer'
+import { noAnswerText } from '@/rag/retrieval/answer'
 import { runSearch } from '@/rag/retrieval/search'
 import { newConversation, sealConversation, withTurn } from '@/rag/conversation/state'
 import { runRetention } from '@/rag/jobs/maintenance'
@@ -30,6 +30,8 @@ import { createWebsite } from '@/rag/websites/service'
  */
 
 const prompts: ChatRequest[] = []
+/** The answer calls among the prompts (each search also makes a routing call first). */
+const answerPrompts = () => prompts.filter((p) => 'answerable' in ((p.jsonSchema as { properties?: object }).properties ?? {}))
 const STOP = new Set(['the', 'a', 'an', 'is', 'are', 'how', 'what', 'does', 'do', 'of', 'to', 'in', 'for', 'and', 'on', 'it', 'long', 'much', 'which'])
 const words = (t: string) => new Set((t.toLowerCase().match(/[\p{L}\p{N}-]+/gu) ?? []).filter((w) => !STOP.has(w)))
 
@@ -158,7 +160,8 @@ describe('answers come only from the key’s own client', () => {
   it('the same question gives each client its own facts, with server-built citations', async () => {
     const a = await search(aSecret, 'How long does standard shipping take?')
     expect(a.status).toBe(200)
-    expect(a.body).toMatchObject({ insufficientContext: false, answer: 'Acme standard shipping takes 3 business days. [c1]', usage: { inputTokens: 100, outputTokens: 20, estimated: false } })
+    // The answer's tokens and the routing call's (40 in, 10 out).
+    expect(a.body).toMatchObject({ insufficientContext: false, answerType: 'answer', answer: 'Acme standard shipping takes 3 business days. [c1]', usage: { inputTokens: 140, outputTokens: 30, estimated: false } })
     expect(a.body.sources).toEqual([
       { id: 'c1', pageId: expect.stringMatching(/^\d+$/), title: 'Acme shipping', url: 'https://acme.example/shipping', snippet: expect.stringContaining('Acme standard shipping'), similarity: expect.any(Number) },
     ])
@@ -192,14 +195,91 @@ describe('no-answer behaviour', () => {
   it('declines when the content has no answer, and never invents a citation', async () => {
     const r = await search(aSecret, 'Who founded the company and when?')
     // The model was asked and declined: its tokens are reported.
-    expect(r.body).toEqual({ requestId: expect.any(String), answer: NO_ANSWER, insufficientContext: true, sources: [], usage: { inputTokens: 100, outputTokens: 20, estimated: false }, conversation: expect.objectContaining({ turn: 1 }) })
+    expect(r.body).toEqual({
+      requestId: expect.any(String),
+      answer: noAnswerText('Acme'),
+      insufficientContext: true,
+      answerType: 'not_found',
+      sources: [],
+      relatedQuestions: [],
+      usage: { inputTokens: 140, outputTokens: 30, estimated: false },
+      conversation: expect.objectContaining({ turn: 1 }),
+    })
   })
 
-  it('below the calibrated threshold, it answers "not enough information" without calling the model', async () => {
+  it('below the calibrated threshold, it gives no answer without calling the model for one', async () => {
     await updateWebsiteDetails(adminCtx(), A, { retrievalConfig: { similarityThreshold: 0.999 } }, publicResolver)
     const r = await search(aSecret, 'How long does standard shipping take?')
-    expect(r.body).toMatchObject({ answer: NO_ANSWER, insufficientContext: true })
+    expect(r.body).toMatchObject({ answer: noAnswerText('Acme'), insufficientContext: true, answerType: 'not_found', sources: [] })
+    expect(answerPrompts()).toHaveLength(0)
+  })
+
+  it('when the model declines but names an on-topic source, that page comes back to try (stored URL, one per page)', async () => {
+    registerChatProvider('bedrock', () => ({
+      provider: 'bedrock',
+      model: 'fake-chat',
+      async generate(req) {
+        const shipping = /<source id="(c\d+)">\ntitle: Acme shipping/.exec(req.user)![1]!
+        return { text: JSON.stringify({ answerable: false, answer: '', cited_ids: [], related_ids: [shipping, 'c99'] }), promptTokens: 100, completionTokens: 20 }
+      },
+    }))
+    const r = await search(aSecret, 'Do you ship to Iceland by boat?')
+    expect(r.body).toMatchObject({ answer: noAnswerText('Acme', true), insufficientContext: true })
+    expect(r.body.sources!.map((s) => [s.id, s.url])).toEqual([['c1', 'https://acme.example/shipping']])
+  })
+})
+
+describe('small talk', () => {
+  const queryEmbeds = () => rawAs({ scope: 'platform' }, `SELECT 1 FROM rag_usage_events WHERE project_id = $1 AND kind = 'embed_query'`, [A])
+
+  it('a greeting gets a friendly fixed reply, with no embedding, no model call and no counted search', async () => {
+    await rawAs({ scope: 'platform' }, `UPDATE rag_websites SET quota_monthly_requests = 1 WHERE project_id = $1`, [A])
+    expect((await search(aSecret, 'How long does standard shipping take?')).status).toBe(200)
+    prompts.length = 0
+    const before = (await queryEmbeds()).length
+
+    // Over the quota now, yet small talk still answers: it costs nothing.
+    const r = await search(aSecret, 'Hi!')
+    expect(r.body).toEqual({
+      requestId: expect.any(String),
+      answer: "Hi! I'm Acme's AI assistant. I can answer your questions about Acme. What would you like to know?",
+      insufficientContext: false,
+      answerType: 'chat',
+      sources: [],
+      relatedQuestions: [],
+      usage: { inputTokens: 0, outputTokens: 0, estimated: false },
+      conversation: expect.objectContaining({ turn: 0 }),
+    })
     expect(prompts).toHaveLength(0)
+    expect(await queryEmbeds()).toHaveLength(before)
+    expect((await search(aSecret, 'How long does standard shipping take?')).body.error?.code).toBe('quota_exceeded')
+
+    const [row] = await rawAs<{ status: string; grounded: boolean | null }>({ scope: 'platform' }, `SELECT status, grounded FROM rag_search_logs WHERE project_id = $1 AND query_redacted = 'Hi!'`, [A])
+    expect(row).toEqual({ status: 'answered', grounded: null })
+  })
+
+  it("greets with the site's own welcome message, and thanks in the widget's language", async () => {
+    await rawAs({ scope: 'platform' }, `UPDATE rag_websites SET widget_config = $2 WHERE project_id = $1`, [A, JSON.stringify({ welcomeMessage: 'Welcome to Acme! Ask about shipping or the XJ-9000.', language: 'fr' })])
+    expect((await search(aSecret, 'hello there')).body.answer).toBe('Welcome to Acme! Ask about shipping or the XJ-9000.')
+    expect((await search(aSecret, 'Merci beaucoup !')).body.answer).toBe('Avec plaisir ! Puis-je vous aider avec autre chose ?')
+  })
+
+  it('a question that starts with a greeting is searched without it, and greeted back', async () => {
+    const r = await search(aSecret, 'Hi, how long does standard shipping take?')
+    expect(r.body.answer).toMatch(/^Hi! .*3 business days/)
+    expect(answerPrompts()).toHaveLength(1)
+    expect(answerPrompts()[0]!.user).toContain('<question>\nhow long does standard shipping take?\n</question>')
+  })
+
+  it("isn't a turn of the conversation: the next question still follows on from the last real one", async () => {
+    const first = await search(aSecret, 'How heavy is the XJ-9000 widget?')
+    const thanks = await search(aSecret, { query: 'thanks', conversation: first.body.conversation!.token })
+    expect(thanks.body.answer).toBe("You're welcome! Is there anything else you'd like to know?")
+    expect(thanks.body.conversation).toMatchObject({ id: first.body.conversation!.id, turn: 1 })
+
+    const follow = await search(aSecret, { query: 'What warranty does it have?', conversation: thanks.body.conversation!.token })
+    expect(follow.body.answer).toMatch(/5 year warranty/)
+    expect(follow.body.conversation).toMatchObject({ id: first.body.conversation!.id, turn: 2 })
   })
 })
 
@@ -244,13 +324,19 @@ describe('keys, origins and CORS', () => {
     // The fake embedder reports no token count, so query embeddings carry our estimate; the model reports its own.
     const embed = (via: string, key: string | null) => ({ kind: 'embed_query', via, key, input_tokens: null, output_tokens: null, estimated_input_tokens: expect.any(Number) })
     const generate = (via: string, key: string | null) => ({ kind: 'generate', via, key, input_tokens: 100, output_tokens: 20, estimated_input_tokens: null })
-    expect(rows).toEqual([
-      embed('secret', aSecretId),
-      generate('secret', aSecretId),
-      embed('publishable', aPublishableId),
-      generate('publishable', aPublishableId),
+    const route = (via: string, key: string | null) => ({ kind: 'rewrite_query', via, key, input_tokens: 40, output_tokens: 10, estimated_input_tokens: null })
+    // Routing and the first search run side by side, so their rows come in either order: compare per channel.
+    const byChannel = [...rows].sort((a, b) => `${a.via} ${a.kind}`.localeCompare(`${b.via} ${b.kind}`))
+    expect(byChannel).toEqual([
       embed('playground', null),
       generate('playground', null),
+      route('playground', null),
+      embed('publishable', aPublishableId),
+      generate('publishable', aPublishableId),
+      route('publishable', aPublishableId),
+      embed('secret', aSecretId),
+      generate('secret', aSecretId),
+      route('secret', aSecretId),
     ])
     const indexing = await rawAs<{ via: string; input_tokens: number | null; estimated: boolean }>(
       { scope: 'platform' },
@@ -417,6 +503,25 @@ describe('playground', () => {
   })
 })
 
+describe('keyword matching', () => {
+  const ctx = () => createProjectContext({ projectId: A, actor: { type: 'system', job: 'playground' }, scopes: ['search:read'], meta: { requestId: 'req_kw', ip: null } })
+  const keywordHits = async (q: string) =>
+    (await runSearch(ctx(), q, { channel: 'playground', requestId: 'req_kw', includeDebug: true })).debug!.retrieved.filter((c) => c.keywordRank !== null).map((c) => [c.url, c.keywordRank] as const)
+
+  it("finds a passage that has the question's rare words even when it lacks the common ones", async () => {
+    // "Acme", "give" and "warranty" aren't all in the widget passage; requiring every word used to miss it.
+    const hits = await keywordHits('What warranty does Acme give on the XJ-9000?')
+    expect(hits[0]?.[0]).toBe('https://acme.example/widget')
+  })
+
+  it('ranks by how rare the matched words are on the site, not by how often a common word repeats', async () => {
+    await addDoc(A, 'https://acme.example/news', 'Acme news', `## News\n\n${'Acme ships news about Acme and Acme products. '.repeat(20)}`)
+    await drain(queue, { queue } as never)
+    const hits = await keywordHits('Acme XJ-9000 warranty')
+    expect(hits[0]?.[0]).toBe('https://acme.example/widget')
+  })
+})
+
 describe('retrieval SQL', () => {
   it('filters by project inside the statement, in both the vector and the keyword scans', async () => {
     const space = { id: 1, provider: 'gemini', model: 'gemini-embedding-001', dimensions: 768, modelVersion: 'gemini-embedding-001@768', tableName: 'rag_chunk_vectors_s1' }
@@ -498,18 +603,20 @@ describe('conversations (follow-up questions)', () => {
     expect(follow.body.sources!.map((s) => s.url)).toEqual(['https://acme.example/widget'])
     expect(follow.body.conversation).toMatchObject({ id: first.body.conversation!.id, turn: 2 })
 
-    // One rewrite call for the search, then the answer with the earlier turn as history (never as a source).
+    // One routing call (which also rewrites the follow-up), then the answer with the earlier turn as history (never
+    // as a source).
     expect(prompts).toHaveLength(2)
-    expect(prompts[0]!.system).toContain('standalone search question')
+    expect(prompts[0]!.system).toContain('standalone search query')
     expect(prompts[0]!.user).toContain('Visitor: How heavy is the XJ-9000 widget?')
-    expect(prompts[1]!.system).toMatch(/7\. The <history> block/)
+    expect(prompts[1]!.system).toMatch(/\d+\. The <history> block/)
     const history = /<history>\n([\s\S]*?)\n<\/history>/.exec(prompts[1]!.user)![1]!
     expect(history.split('\n')).toEqual(['Visitor: How heavy is the XJ-9000 widget?', expect.stringMatching(/^Assistant: .*2 kilograms/)])
     expect(history).not.toMatch(/\[c\d\]/)
     // The rewrite's tokens count with the answer's: in the response, the usage records and the logs.
     expect(follow.body.usage).toEqual({ inputTokens: 140, outputTokens: 30, estimated: false })
-    const rewrites = await rawAs<{ via: string; input_tokens: number }>({ scope: 'platform' }, `SELECT via, input_tokens FROM rag_usage_events WHERE project_id = $1 AND kind = 'rewrite_query'`, [A])
-    expect(rewrites).toEqual([{ via: 'secret', input_tokens: 40 }])
+    // A routing call for each of the three searches.
+    const rewrites = await rawAs<{ via: string; input_tokens: number }>({ scope: 'platform' }, `SELECT via, input_tokens FROM rag_usage_events WHERE project_id = $1 AND kind = 'rewrite_query' ORDER BY id`, [A])
+    expect(rewrites).toEqual([1, 2, 3].map(() => ({ via: 'secret', input_tokens: 40 })))
 
     const rows = await logs()
     expect(rows.map((r) => [r.turn, r.standalone_query_redacted])).toEqual([
@@ -553,8 +660,9 @@ describe('conversations (follow-up questions)', () => {
     expect(follow.body.sources!.map((s) => s.url)).toEqual(['https://acme.example/widget'])
     expect(follow.body.usage).toEqual({ inputTokens: 130, outputTokens: 20, estimated: false })
     expect((await logs()).at(-1)).toMatchObject({ turn: 2, standalone_query_redacted: null })
-    const rewrites = await rawAs<{ input_tokens: number }>({ scope: 'platform' }, `SELECT input_tokens FROM rag_usage_events WHERE project_id = $1 AND kind = 'rewrite_query'`, [A])
-    expect(rewrites).toEqual([{ input_tokens: 30 }])
+    // The first search's routing call, then the failed one's billed tokens.
+    const rewrites = await rawAs<{ input_tokens: number }>({ scope: 'platform' }, `SELECT input_tokens FROM rag_usage_events WHERE project_id = $1 AND kind = 'rewrite_query' ORDER BY id`, [A])
+    expect(rewrites).toEqual([{ input_tokens: 40 }, { input_tokens: 30 }])
   })
 
   it('only the last three turns travel; the conversation keeps its ID and counts turns', async () => {

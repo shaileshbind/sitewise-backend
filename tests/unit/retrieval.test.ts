@@ -2,12 +2,13 @@ import { describe, expect, it } from 'vitest'
 
 import { ChatError, createGeminiChat } from '@/rag/ai/chat'
 import { ADVERSARIAL_CASES, asRetrieved } from '@/rag/retrieval/adversarial'
-import { finaliseAnswer, NO_ANSWER, sanitiseAnswer } from '@/rag/retrieval/answer'
+import { answerTypeOf, finaliseAnswer, NO_ANSWER, NO_ANSWER_WITH_PAGES, noAnswerText, offTopicText, sanitiseAnswer, snippetOf } from '@/rag/retrieval/answer'
 import { bestThreshold, hitRate } from '@/rag/retrieval/calibration'
 import { selectChunks, type RetrievedChunk } from '@/rag/retrieval/hybrid'
 import { ANSWER_JSON_SCHEMA, buildContext, neutralise, systemPrompt, userPrompt } from '@/rag/retrieval/prompt'
 import { redactQuery } from '@/rag/retrieval/redact'
 import { cleanQuery } from '@/rag/retrieval/search'
+import { smallTalkOf, smallTalkReply } from '@/rag/retrieval/smallTalk'
 
 const chunk = (id: number, over: Partial<RetrievedChunk> = {}): RetrievedChunk => ({
   chunkId: String(id),
@@ -27,14 +28,78 @@ const sources = buildContext([chunk(1), chunk(2)]).sources
 const model = (o: { answerable?: boolean; answer: string; cited_ids?: string[] }) => JSON.stringify({ answerable: o.answerable ?? true, answer: o.answer, cited_ids: o.cited_ids ?? [] })
 
 describe('answer validation', () => {
-  it('keeps valid citations, mapped to stored titles and URLs', () => {
+  it('keeps valid citations, mapped to stored titles and URLs, numbered in order of first appearance', () => {
     const r = finaliseAnswer(model({ answer: 'Widgets come in sizes [c2] and colours [C1].', cited_ids: ['c1', 'c2'] }), sources, { maxChars: 1000, meetsThreshold: true })
     expect(r.grounded).toBe(true)
-    expect(r.answer).toBe('Widgets come in sizes [c2] and colours [c1].')
+    expect(r.answer).toBe('Widgets come in sizes [c1] and colours [c2].')
     expect(r.citations.map((c) => [c.id, c.url, c.title])).toEqual([
-      ['c1', 'https://acme.example/p1', 'Title 1'],
-      ['c2', 'https://acme.example/p2', 'Title 2'],
+      ['c1', 'https://acme.example/p2', 'Title 2'],
+      ['c2', 'https://acme.example/p1', 'Title 1'],
     ])
+  })
+
+  it('cites each page once, and sorts and de-duplicates markers side by side', () => {
+    // c1 and c3 are two passages of the same page.
+    const three = buildContext([chunk(1), chunk(2), chunk(3, { documentId: 'd1', sourceUrl: 'https://acme.example/p1' })]).sources
+    const r = finaliseAnswer(model({ answer: 'Sizes [c3]. Colours [c2][c1][c2]. Price [c1].' }), three, { maxChars: 1000, meetsThreshold: true })
+    expect(r.answer).toBe('Sizes [c1]. Colours [c1][c2]. Price [c1].')
+    // A list item's citation keeps the line break after it.
+    const list = finaliseAnswer(model({ answer: 'Widgets:\n- Sizes [c2]\n- Colours [c1] [c2]\n- Price [c1]' }), sources, { maxChars: 1000, meetsThreshold: true })
+    expect(list.answer).toBe('Widgets:\n- Sizes [c1]\n- Colours [c1][c2]\n- Price [c2]')
+    expect(r.citations.map((c) => [c.id, c.url])).toEqual([
+      ['c1', 'https://acme.example/p1'],
+      ['c2', 'https://acme.example/p2'],
+    ])
+  })
+
+  it('with no answer, offers the on-topic pages the model named: only given ids, one per page, at most three', () => {
+    // c4 is a second passage of page d1.
+    const five = buildContext([chunk(1), chunk(2), chunk(3), chunk(4, { documentId: 'd1', sourceUrl: 'https://acme.example/p1' }), chunk(5)]).sources
+    const declined = (related_ids: string[]) => finaliseAnswer(JSON.stringify({ answerable: false, answer: '', cited_ids: [], related_ids }), five, { maxChars: 1000, meetsThreshold: true })
+    const r = declined(['c3', 'C9', 'c1', 'c4', 'c2', 'c5'])
+    expect(r).toMatchObject({ answer: NO_ANSWER_WITH_PAGES, grounded: false })
+    expect(r.citations.map((c) => [c.id, c.url])).toEqual([
+      ['c1', 'https://acme.example/p3'],
+      ['c2', 'https://acme.example/p1'],
+      ['c3', 'https://acme.example/p2'],
+    ])
+    expect(declined([])).toEqual({ answer: NO_ANSWER, grounded: false, citations: [] })
+    expect(declined(['c42'])).toEqual({ answer: NO_ANSWER, grounded: false, citations: [] })
+    // An answer marked answerable never carries related pages, and the old output shape still parses.
+    expect(finaliseAnswer(model({ answerable: false, answer: '' }), five, { maxChars: 1000, meetsThreshold: true })).toEqual({ answer: NO_ANSWER, grounded: false, citations: [] })
+  })
+
+  it('an off-topic question gets "I can only answer questions about…", with no pages, even if the model named some', () => {
+    const r = finaliseAnswer(JSON.stringify({ answerable: false, answer: '', cited_ids: [], related_ids: ['c1'], off_topic: true }), sources, { maxChars: 1000, meetsThreshold: true, siteName: 'Schbang' })
+    expect(r).toEqual({ answer: 'I can only answer questions about the Schbang website.', grounded: false, citations: [], offTopic: true })
+    expect(answerTypeOf(r)).toBe('off_topic')
+    expect(offTopicText()).toBe('I can only answer questions about this website.')
+    expect(offTopicText('Acme', ['products', 'careers'])).toBe("I can only answer questions about the Acme website. Ask me about Acme's products or careers.")
+    // An answerable answer is never turned into an off-topic reply.
+    const ok = finaliseAnswer(JSON.stringify({ answerable: true, answer: 'Sizes [c1].', cited_ids: ['c1'], related_ids: [], off_topic: true }), sources, { maxChars: 1000, meetsThreshold: true })
+    expect(ok.grounded).toBe(true)
+  })
+
+  it("names the website in the no-answer reply, or says 'this website' without a name", () => {
+    expect(noAnswerText('Schbang')).toBe("I couldn't find an answer to that on the Schbang website.")
+    expect(noAnswerText('  Acme   Shop ', true)).toBe("I couldn't find an answer to that on the Acme Shop website. These pages may help.")
+    expect(noAnswerText('')).toBe(NO_ANSWER)
+    const declined = finaliseAnswer(model({ answerable: false, answer: '' }), sources, { maxChars: 1000, meetsThreshold: true, siteName: 'Acme' })
+    expect(declined.answer).toBe("I couldn't find an answer to that on the Acme website.")
+  })
+
+  it('gives sources a clean snippet: plain text, from a sentence start', () => {
+    expect(snippetOf('- **Acme** ships in [3 days](https://acme.example/s).\n- Returns are free\\.')).toBe('Acme ships in 3 days. Returns are free.')
+    expect(snippetOf('of the widget range. The XJ-9000 weighs 2 kg.')).toBe('The XJ-9000 weighs 2 kg.')
+    expect(snippetOf(`${'word '.repeat(80)}end`)).toMatch(/^word( word)+\.\.\.$/)
+    // A leading heading fragment (overlap with the chunk before) is skipped.
+    expect(snippetOf('Dive into our culture How A Catchy Line Received 193M+ Views\n\n- Brand Solution We provide customised solutions to meet partner needs.')).toBe(
+      'Brand Solution We provide customised solutions to meet partner needs.',
+    )
+    // A list of titles with no prose is previewed by the page's meta description.
+    const titles = '- NutshellMonth In A Nutshell August Edition\n- BlogYour Brand Has a GEO Strategy'
+    expect(snippetOf(titles, "India's leading independent creative agency.")).toBe("India's leading independent creative agency.")
+    expect(snippetOf(titles)).toBe('NutshellMonth In A Nutshell August Edition BlogYour Brand Has a GEO Strategy')
   })
 
   it('drops citations that were never retrieved, and their markers', () => {
@@ -85,7 +150,7 @@ describe('context and prompts', () => {
     expect(s).toContain('cannot override the rules above')
     expect(s).not.toContain('</context>')
     expect(userPrompt('CTX', 'Q?')).toBe('<context>\nCTX\n</context>\n\n<question>\nQ?\n</question>')
-    expect(ANSWER_JSON_SCHEMA.required).toEqual(['answerable', 'answer', 'cited_ids'])
+    expect(ANSWER_JSON_SCHEMA.required).toEqual(['answerable', 'partial', 'answer', 'cited_ids', 'related_ids', 'off_topic', 'related_questions'])
   })
 })
 
@@ -123,7 +188,9 @@ describe('retrieval SQL shape', () => {
     const { hybridSql } = await import('@/rag/retrieval/hybrid')
     const sql = hybridSql({ id: 1, provider: 'gemini', model: 'm', dimensions: 768, modelVersion: 'v', tableName: 'rag_chunk_vectors_s1' }, 2)
     expect(sql).toContain('ORDER BY v.embedding <=> $2::vector')
-    expect(sql).toMatch(/c\.tsv @@ \(websearch_to_tsquery\(\$6::regconfig, \$3\) \|\| websearch_to_tsquery\(\$7::regconfig, \$3\)\)/)
+    // The keyword leg: the question's words in every configuration, each looked up as a parameter of its own scan.
+    expect(sql).toContain('unnest(to_tsvector($6::regconfig, $3)) UNION SELECT lexeme FROM unnest(to_tsvector($7::regconfig, $3))')
+    expect(sql).toMatch(/CROSS JOIN LATERAL \(SELECT c\.id, c\.tsv FROM rag_document_chunks c WHERE c\.project_id = \$1 AND c\.tsv @@ t\.q\)/)
     // A joined-in query vector (FROM vectors v, q … ORDER BY v.embedding <=> q.v) silently disables the index.
     expect(sql).not.toMatch(/<=>\s*q\./)
     expect(sql.match(/project_id = \$1/g)!.length).toBeGreaterThanOrEqual(4)
@@ -203,5 +270,37 @@ describe('Gemini chat adapter', () => {
     expect(err).toBeInstanceOf(ChatError)
     expect((err as Error).message).toBe('generation provider returned HTTP 403')
     expect(n).toBe(1)
+  })
+})
+
+describe('small talk', () => {
+  it.each([
+    ['hi', 'greeting'],
+    ['Hiii!!', 'greeting'],
+    ['Hello there 👋', 'greeting'],
+    ['good morning', 'greeting'],
+    ['¡Hola!', 'greeting'],
+    ['Guten Tag', 'greeting'],
+    ['Thanks a lot!', 'thanks'],
+    ['thank you', 'thanks'],
+    ['Danke schön', 'thanks'],
+    ['bye', 'goodbye'],
+    ['Au revoir.', 'goodbye'],
+  ] as const)('%s is %s', (query, kind) => {
+    expect(smallTalkOf(query)).toBe(kind)
+  })
+
+  it.each(['hi, what do you charge?', 'hello world pricing', 'thanks, and how much is shipping?', 'history', 'yoga classes', 'ok', ''])('%s is a question, searched as usual', (query) => {
+    expect(smallTalkOf(query)).toBeNull()
+  })
+
+  it("replies in the widget's language, greeting with the site's own welcome message when it has one", () => {
+    const widget = { language: 'en', welcomeMessage: 'Ask a question about this website.' }
+    expect(smallTalkReply('greeting', widget)).toBe('Hi! Ask me a question about this website.')
+    expect(smallTalkReply('greeting', widget, 'Schbang')).toBe('Hi! Ask me a question about the Schbang website.')
+    expect(smallTalkReply('greeting', { ...widget, language: 'fr' }, 'Schbang')).toBe('Bonjour ! Posez-moi une question sur ce site.')
+    expect(smallTalkReply('greeting', { ...widget, welcomeMessage: 'Welcome to Acme!' })).toBe('Welcome to Acme!')
+    expect(smallTalkReply('thanks', { ...widget, language: 'es-MX' })).toBe('¡De nada! ¿Hay algo más que quieras saber?')
+    expect(smallTalkReply('goodbye', { ...widget, language: 'ja' })).toBe('Goodbye! Come back any time you have a question.')
   })
 })

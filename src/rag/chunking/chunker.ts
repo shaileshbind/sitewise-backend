@@ -126,6 +126,7 @@ export function chunkDocument(doc: { title: string | null; body: string }, optio
     cur = null
   }
 
+  const headings: string[] = []
   for (const raw of splitBlocks(doc.body)) {
     const h = HEADING.exec(raw)
     if (h && !raw.includes('\n')) {
@@ -133,6 +134,7 @@ export function chunkDocument(doc: { title: string | null; body: string }, optio
       const level = h[1]!.length
       headingPath.length = level - 1
       headingPath[level - 1] = plainText(h[2]!).trim()
+      if (headingPath[level - 1]) headings.push(headingPath[level - 1]!)
       section++
       continue
     }
@@ -155,6 +157,9 @@ export function chunkDocument(doc: { title: string | null; body: string }, optio
     }
   }
   flush()
+  // A page whose only text is in headings would otherwise be indexed with nothing to find: its headings become its
+  // one passage.
+  if (drafts.length === 0 && headings.length) drafts.push({ parts: [headings.join('\n\n').slice(0, 8000)], heading: doc.title?.trim() ?? '', section: 0 })
 
   // A tiny trailing chunk joins the previous one in the same section when it fits.
   const merged: Draft[] = []

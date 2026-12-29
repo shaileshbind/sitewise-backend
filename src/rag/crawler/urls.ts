@@ -60,6 +60,20 @@ export function inHostScope(hostname: string, scope: HostScope): boolean {
   return scope.includeSubdomains && host.endsWith(`.${site}`)
 }
 
+/**
+ * The website's own pages over its own scheme: an http:// link to an https:// site (absolute links in CMS content often
+ * keep the old scheme) is the same page, and would otherwise be crawled and indexed twice. Only addresses in the
+ * website's scope change.
+ */
+export function onSiteScheme(url: string, websiteUrl: string, scope: HostScope): string {
+  const u = new URL(url)
+  const site = new URL(websiteUrl)
+  if (u.protocol === site.protocol || !inHostScope(u.hostname, scope)) return url
+  u.protocol = site.protocol
+  if ((u.protocol === 'https:' && u.port === '80') || (u.protocol === 'http:' && u.port === '443')) u.port = ''
+  return u.toString()
+}
+
 /** A website's crawl scope from its settings. */
 export function websiteScope(w: { websiteHost: string; includeSubdomains: boolean; indexingConfig: { allowedSubdomains?: readonly string[] } }): HostScope {
   return { host: w.websiteHost, includeSubdomains: w.includeSubdomains, allowedHosts: w.indexingConfig.allowedSubdomains ?? [] }

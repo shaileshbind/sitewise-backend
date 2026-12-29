@@ -12,6 +12,8 @@ export type WebsiteDocState = {
   lastModified: string | null
   lastFetchedAt: Date | null
   missCount: number
+  /** The extractor version that read the stored text (crawler/extract.ts EXTRACTOR_VERSION); null before versions. */
+  extractorVersion: number | null
 }
 
 export async function findWebsiteDocument(db: ProjectDb, normalizedUrl: string, opts: { forUpdate?: boolean } = {}): Promise<WebsiteDocState | null> {
@@ -23,8 +25,11 @@ export async function findWebsiteDocument(db: ProjectDb, normalizedUrl: string, 
     http_last_modified: string | null
     last_fetched_at: Date | null
     miss_count: number
+    extractor_version: number | null
   }>(
-    `SELECT id::text, content_hash, status, http_etag, http_last_modified, last_fetched_at, miss_count FROM rag_documents
+    `SELECT id::text, content_hash, status, http_etag, http_last_modified, last_fetched_at, miss_count,
+            CASE WHEN metadata->>'extractor' ~ '^[0-9]{1,6}$' THEN (metadata->>'extractor')::int END AS extractor_version
+     FROM rag_documents
      WHERE project_id = $1 AND source_type = 'website' AND normalized_url = $2 ${opts.forUpdate ? 'FOR UPDATE' : ''}`,
     [db.ctx.projectId, normalizedUrl],
   )
@@ -38,6 +43,7 @@ export async function findWebsiteDocument(db: ProjectDb, normalizedUrl: string, 
         lastModified: r.http_last_modified,
         lastFetchedAt: r.last_fetched_at,
         missCount: r.miss_count,
+        extractorVersion: r.extractor_version,
       }
     : null
 }
@@ -172,6 +178,18 @@ export async function missUnseenWebsiteDocuments(db: ProjectDb, crawlJobId: stri
     else if (outcome === 'tombstoned') tombstoned++
   }
   return { tombstoned, deleted }
+}
+
+/**
+ * Addresses of the website's crawled pages (tombstoned ones too, so a page that comes back is found again), oldest
+ * first. An incremental crawl starts from these as well as from the start page and sitemaps.
+ */
+export async function knownWebsitePageUrls(db: ProjectDb): Promise<string[]> {
+  const { rows } = await db.query<{ url: string }>(
+    `SELECT normalized_url AS url FROM rag_documents WHERE project_id = $1 AND source_type = 'website' AND status <> 'superseded' ORDER BY id`,
+    [db.ctx.projectId],
+  )
+  return rows.map((r) => r.url)
 }
 
 export type DocumentSummary = {

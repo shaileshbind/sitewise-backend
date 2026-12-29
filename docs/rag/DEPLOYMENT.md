@@ -37,7 +37,7 @@ How the platform goes to production, and how it is upgraded and rolled back. [PR
 
 | Service | Start | Count | Notes |
 | --- | --- | --- | --- |
-| Backend | `npm run start` (port 3003) | 2 behind the proxy | Stateless; limits and jobs live in Postgres |
+| Backend | `npm run start:web` (port 3003; `npm run start` also starts a worker) | 2 behind the proxy | Stateless; limits and jobs live in Postgres |
 | Worker | `npm run worker` | 1, a second for headroom | Crawls, indexing, refreshes, verification, roll-ups and all scheduled jobs. Several are safe (pg-boss). With JavaScript rendering, add about 200 MB per `CRAWLER_RENDER_CONCURRENCY` |
 | Dashboard | in `frontend/`: `npm run start` (port 3001) | 1 | Talks to the backend's internal hostname |
 | PostgreSQL 18 + pgvector ≥ 0.8 | managed | 1 primary with point-in-time recovery | Start at 2 vCPU / 8 GB and adjust from monitoring; not measured on server hardware |
@@ -73,7 +73,7 @@ Secrets come from the host's secret manager, never from files in images or the r
 1. Provision Postgres (PITR on). Create the owner role and `rag_app`, and enable `vector`.
 2. Run `npm run migrate` from `backend/` as the owner. `migrate:status` should list every migration up to `rag_v2_hardening`.
 3. Start the backend, on the internal hostname only. Create the first admin (`/admin` first-register) **before** the public hostname is opened. Check that `GET /api/ready` returns `rls: true`.
-4. On the worker's image, install Chromium's headless shell for JavaScript rendering: `npx playwright-core install --with-deps --only-shell chromium` in `backend/`. Run the worker as a non-root user. Chromium's sandbox needs unprivileged user namespaces, or a seccomp profile that allows them. Where the platform can't provide that, set `CRAWLER_RENDER_SANDBOX=false` only if the worker's container is itself locked down (non-root, no added capabilities, read-only file system, egress limited to the internet). Start the worker, and check its log for `worker started` (it shows `renderConcurrency`). Then start the dashboard.
+4. On the worker's image, install Chromium's headless shell for JavaScript rendering: `npx playwright-core install --with-deps --only-shell chromium` in `backend/`. Rendering is automatic by default (ADR-070): only pages whose HTML has almost no text are rendered, so without Chromium those pages stay nearly empty in the index. Run the worker as a non-root user. Chromium's sandbox needs unprivileged user namespaces, or a seccomp profile that allows them. Where the platform can't provide that, set `CRAWLER_RENDER_SANDBOX=false` only if the worker's container is itself locked down (non-root, no added capabilities, read-only file system, egress limited to the internet). Start the worker, and check its log for `worker started` (it shows `renderConcurrency`). Then start the dashboard.
 5. Open the public hostname.
 6. **Smoke test:**
    - create a test client and website;

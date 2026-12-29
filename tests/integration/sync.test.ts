@@ -83,6 +83,8 @@ const crawlJobs = (projectId: string) => rawAs<{ id: string; kind: string; state
 const docs = (projectId: string) =>
   rawAs<{ normalized_url: string; status: string; body: string }>({ scope: 'platform' }, 'SELECT normalized_url, status, body FROM rag_documents WHERE project_id = $1 ORDER BY normalized_url', [projectId])
 const path = (url: string) => new URL(url).pathname
+/** `count` different paragraphs about `topic`: one paragraph repeated would be read as a marquee and kept once. */
+const paragraphs = (topic: string, count: number) => Array.from({ length: count }, (_, i) => `<p>${topic}, note ${i + 1}.</p>`).join('')
 const auditActions = async (projectId: string) =>
   (await rawAs<{ action: string; details: Record<string, unknown> }>({ scope: 'platform' }, 'SELECT action, details FROM rag_audit_logs WHERE project_id = $1 ORDER BY id', [projectId])).map((a) => a.action)
 
@@ -372,7 +374,7 @@ describe('site webhooks', () => {
   })
 
   it("a page refreshed during a crawl isn't swept away by that crawl's end", async () => {
-    fx.sites['site-a.test']!['/unlinked'] = { body: `<html><head><title>New</title></head><body><article><h1>New</h1>${'<p>A page no link points to yet. '.repeat(10)}</p></article></body></html>` }
+    fx.sites['site-a.test']!['/unlinked'] = { body: `<html><head><title>New</title></head><body><article><h1>New</h1>${paragraphs('A page no link points to yet', 10)}</article></body></html>` }
     await crawl(A)
     await send({ event: 'page.created', url: `${base()}/unlinked` })
     await drain(queue, deps())
@@ -466,8 +468,8 @@ describe('crawl rules and settings', () => {
     fx.sites['site-a.test']!['/extra-sitemap.xml'] = { type: 'application/xml', body: `<urlset><url><loc>${docsBase}/guide</loc></url><url><loc>${docsBase}/secret</loc></url></urlset>` }
     fx.sites['docs.site-a.test'] = {
       '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nDisallow: /secret\n' },
-      '/guide': { body: `<html><head><title>Guide</title></head><body><article><h1>Guide</h1>${'<p>How to set up the widget, step by step. '.repeat(8)}</p></article></body></html>` },
-      '/secret': { body: `<html><body><article>${'<p>Secret. '.repeat(20)}</p></article></body></html>` },
+      '/guide': { body: `<html><head><title>Guide</title></head><body><article><h1>Guide</h1>${paragraphs('How to set up the widget, step by step', 8)}</article></body></html>` },
+      '/secret': { body: `<html><body><article>${paragraphs('Secret', 20)}</article></body></html>` },
     }
     await setCrawlRules(adminCtx(), A, { sitemapUrls: [`${fx.base('site-a.test')}/extra-sitemap.xml`], allowedSubdomains: ['docs.site-a.test'] })
     await crawl(A)

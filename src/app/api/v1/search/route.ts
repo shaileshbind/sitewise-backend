@@ -45,7 +45,7 @@ export const POST = route({ name: 'search', ipLimit: { limit: 60, windowSeconds:
         const r = publicResult(requestId, result)
         for (const delta of answerPieces(r.answer)) emit('answer', { delta })
         emit('sources', { sources: r.sources })
-        emit('done', { requestId, insufficientContext: r.insufficientContext, usage: r.usage, conversation: r.conversation })
+        emit('done', { requestId, insufficientContext: r.insufficientContext, answerType: r.answerType, relatedQuestions: r.relatedQuestions, usage: r.usage, conversation: r.conversation })
       },
       { requestId, headers: caller.cors },
     )

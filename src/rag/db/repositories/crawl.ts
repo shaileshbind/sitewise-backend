@@ -299,6 +299,17 @@ export async function openUrlCount(db: ProjectDb, jobId: string): Promise<number
   return rows[0]!.n
 }
 
+/** Pages the website's sitemaps list that this crawl couldn't index (gone, skipped, blocked or failed), a few named. */
+export async function sitemapUrlsNotIndexed(db: ProjectDb, jobId: string): Promise<{ count: number; examples: { url: string; status: string; error: string | null }[] }> {
+  const { rows } = await db.query<{ url: string; status: string; error: string | null; total: number }>(
+    `SELECT url, status, error, count(*) OVER ()::int AS total FROM rag_crawl_urls
+     WHERE project_id = $1 AND crawl_job_id = $2 AND discovered_from = 'sitemap' AND status NOT IN ('done', 'unchanged', 'pending', 'fetching')
+     ORDER BY id LIMIT 10`,
+    [db.ctx.projectId, jobId],
+  )
+  return { count: rows[0]?.total ?? 0, examples: rows.map(({ url, status, error }) => ({ url, status, error })) }
+}
+
 export async function skipOpenUrls(db: PlatformDb | ProjectDb, projectId: string, jobId: string, reason: string): Promise<number> {
   const r = await db.query(
     `UPDATE rag_crawl_urls SET status = 'skipped', error = $3, updated_at = now()

@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto'
 
 import { getCoreEnv } from '../config/env'
+import { EXTRACTOR_VERSION } from '../crawler/extract'
 import { readFetchedPage } from '../crawler/rendering'
 import { robotsForOrigin } from '../crawler/robots'
-import { inHostScope, isExcluded, looksLikeNonHtml, normalizeCrawlUrl, websiteScope } from '../crawler/urls'
+import { inHostScope, isExcluded, looksLikeNonHtml, normalizeCrawlUrl, onSiteScheme, websiteScope } from '../crawler/urls'
 import { fetcherFor, storePage, type CrawlerDeps } from '../crawler/worker'
 import { getOwnClient } from '../db/repositories/clients'
 import { activeCrawlJob } from '../db/repositories/crawl'
@@ -90,8 +91,9 @@ async function refreshPage(ctx: ProjectContext, data: JobPayloads['page.refresh'
       }
     }
 
-    // 3. Fetch, conditionally when we have the page.
-    const res = await fetcher.fetch(url, { accept: HTML_TYPES, conditional: doc && doc.status !== 'tombstoned' ? { etag: doc.etag, lastModified: doc.lastModified } : {} })
+    // 3. Fetch, conditionally when we have the page as the current extractor read it.
+    const current = doc && doc.status !== 'tombstoned' && doc.extractorVersion === EXTRACTOR_VERSION
+    const res = await fetcher.fetch(url, { accept: HTML_TYPES, conditional: current ? { etag: doc.etag, lastModified: doc.lastModified } : {} })
     const missThreshold = website.indexingConfig.missThreshold ?? deps.missThreshold ?? DEFAULT_MISS_THRESHOLD
     if (res.status === 304) {
       if (doc) await withProjectTx(ctx, (db) => touchDocument(db, doc.id))
@@ -104,7 +106,7 @@ async function refreshPage(ctx: ProjectContext, data: JobPayloads['page.refresh'
     // Rendered in the browser first when the website asks for it, exactly as a crawl would.
     const { page, note } = await readFetchedPage(res, { website, rules, userAgent, deps })
     if (note) log.info('page refresh not rendered', { projectId: ctx.projectId, note })
-    if (page.noindex) {
+    if (page.noindex || page.placeholder) {
       if (doc) await withProjectTx(ctx, (db) => recordMiss(db, doc.id, missThreshold))
       return 'removed'
     }
@@ -113,7 +115,7 @@ async function refreshPage(ctx: ProjectContext, data: JobPayloads['page.refresh'
     // 4. Store under the same key a crawl would use: an in-scope canonical URL, else the URL we ended up at.
     const scope = websiteScope(website)
     const finalUrl = normalizeCrawlUrl(res.url) ?? url
-    const key = page.canonical && inHostScope(new URL(page.canonical).hostname, scope) ? page.canonical : finalUrl
+    const key = onSiteScheme(page.canonical && inHostScope(new URL(page.canonical).hostname, scope) ? page.canonical : finalUrl, website.websiteUrl, scope)
     if (isExcluded(key, website.indexingConfig.excludePatterns)) return 'skipped'
     // Seen by an unfinished crawl, so that crawl's end-of-run sweep doesn't count the page as missing. The page limit
     // is checked again on the key actually stored (a canonical or redirect target can be a new page), under the

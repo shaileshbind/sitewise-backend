@@ -86,6 +86,19 @@ describe('initial crawl', () => {
     expect(fx.requests.filter((r) => r.host === 'site-b.test')).toEqual([])
   })
 
+  it("a staging copy's sitemap that lists the production host is read for its paths, fetched only on the site itself", async () => {
+    const site = fx.sites['site-a.test']!
+    // The sitemap lists pages under the production host only; /industries is linked from nowhere.
+    site['/sitemap-pages.xml']!.body = '<urlset><url><loc>https://www.production.example/industries</loc></url><url><loc>https://www.production.example/private/x</loc></url></urlset>'
+    site['/industries'] = { body: `<html><head><title>Industries</title></head><body><article><h1>Industries</h1><p>${'We work with FMCG, BFSI and automotive brands across India and Europe. '.repeat(4)}</p></article></body></html>` }
+    await crawl(A)
+    await drain(queue, fixtureDeps(fx, queue))
+    expect((await docs(A)).map((d) => path(d.normalized_url))).toContain('/industries')
+    expect(fx.requests.filter((r) => r.host.includes('production.example'))).toEqual([])
+    // robots.txt still applies to the mapped path.
+    expect(fx.requests.filter((r) => r.host === 'site-a.test').map((r) => r.path)).not.toContain('/private/x')
+  })
+
   it('respects the page cap', async () => {
     await rawAs({ scope: 'platform' }, `UPDATE rag_websites SET indexing_config = indexing_config || '{"maxPages": 3}' WHERE project_id = $1`, [A])
     const id = await crawl(A)
@@ -120,6 +133,33 @@ describe('incremental recrawl', () => {
     expect((await frontier(id)).find((u) => path(u.url) === '/products/widget')?.status).toBe('unchanged')
   })
 
+  it('a page linked only from an unchanged (304) page is still checked, not taken for removed', async () => {
+    fx.sites['site-a.test']!['/blog']!.etag = '"b1"'
+    await crawl(A)
+    await drain(queue, fixtureDeps(fx, queue))
+    await rawAs({ scope: 'platform' }, `UPDATE rag_documents SET status = 'indexed' WHERE project_id = $1`, [A])
+
+    // /blog answers 304 without a body, so its link to /blog/post-1 can't be read this time.
+    const id = await crawl(A, 'incremental')
+    await drain(queue, fixtureDeps(fx, queue))
+    const urls = await frontier(id)
+    expect(urls.find((u) => path(u.url) === '/blog')?.status).toBe('unchanged')
+    expect(urls.find((u) => path(u.url) === '/blog/post-1')?.status).toBe('unchanged')
+    expect((await docs(A)).find((d) => path(d.normalized_url) === '/blog/post-1')).toMatchObject({ status: 'indexed', miss_count: 0 })
+  })
+
+  it('an incremental crawl brings back a page wrongly taken for removed', async () => {
+    await crawl(A)
+    await drain(queue, fixtureDeps(fx, queue))
+    await rawAs({ scope: 'platform' }, `UPDATE rag_documents SET status = 'tombstoned', tombstoned_at = now(), miss_count = 1 WHERE project_id = $1 AND normalized_url LIKE '%/blog/post-1'`, [A])
+    // Nothing links to it any more, but it is still on the site.
+    fx.sites['site-a.test']!['/blog']!.body = fx.sites['site-a.test']!['/blog']!.body!.replace('<a href="/blog/post-1">Post 1</a>', '')
+
+    await crawl(A, 'incremental')
+    await drain(queue, fixtureDeps(fx, queue))
+    expect((await docs(A)).find((d) => path(d.normalized_url) === '/blog/post-1')).toMatchObject({ status: 'pending', miss_count: 0 })
+  })
+
   it('re-queues a changed page for indexing', async () => {
     await crawl(A)
     await drain(queue, fixtureDeps(fx, queue))
@@ -147,6 +187,23 @@ describe('incremental recrawl', () => {
     await drain(queue, fixtureDeps(fx, queue))
     post = (await docs(A)).find((d) => path(d.normalized_url) === '/blog/post-1')
     expect(post).toBeUndefined() // missThreshold = 2 for the fixture client
+  })
+
+  it('a page that turns noindex is deleted after repeated misses, and the crawl still finishes', async () => {
+    await crawl(A)
+    await drain(queue, fixtureDeps(fx, queue))
+    const about = fx.sites['site-a.test']!['/about']!
+    about.body = about.body!.replace('<head>', '<head><meta name="robots" content="noindex">')
+    for (const miss of [1, 2]) {
+      const id = await crawl(A, 'full')
+      await drain(queue, fixtureDeps(fx, queue))
+      // Every URL is settled (none left fetching), also when the miss deletes the page.
+      const [job] = await rawAs<{ state: string }>({ scope: 'platform' }, 'SELECT state FROM rag_crawl_jobs WHERE id = $1', [id])
+      expect(job!.state).toBe('completed')
+      const page = (await docs(A)).find((d) => path(d.normalized_url) === '/about')
+      if (miss === 1) expect(page).toMatchObject({ status: 'tombstoned', miss_count: 1 })
+      else expect(page).toBeUndefined()
+    }
   })
 
   it('a transient failure does not tombstone a page', async () => {

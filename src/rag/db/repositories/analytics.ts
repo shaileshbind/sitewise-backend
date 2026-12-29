@@ -180,11 +180,16 @@ export type QuestionRow = { question: string; asked: number; answered: number; n
 /**
  * Most-asked and unanswered questions for one website, from the redacted search logs (so only within log
  * retention). Questions are grouped case- and whitespace-insensitively, a follow-up by its standalone version (so "and
- * the price?" counts with the question it stands for); errors and the admin playground are left out.
+ * the price?" counts with the question it stands for); errors and the admin playground are left out. A declined
+ * off-topic question isn't a gap in the site's content, so only "not found" counts as unanswered (searches logged
+ * before answer types count as before).
  */
+const NOT_FOUND = `l.status = 'no_answer' AND coalesce(l.answer_type, 'not_found') = 'not_found'`
+
 export async function websiteQuestions(db: PlatformDb | ProjectDb, projectId: string, days: number, limit = 25): Promise<{ top: QuestionRow[]; unanswered: QuestionRow[] }> {
   const base = `SELECT min(coalesce(l.standalone_query_redacted, l.query_redacted)) AS question, count(*)::int AS asked,
-      count(*) FILTER (WHERE l.status = 'answered')::int AS answered, count(*) FILTER (WHERE l.status = 'no_answer')::int AS no_answer,
+      count(*) FILTER (WHERE l.status = 'answered')::int AS answered,
+      count(*) FILTER (WHERE ${NOT_FOUND})::int AS no_answer,
       count(f.rating) FILTER (WHERE f.rating = -1)::int AS disliked, max(l.created_at) AS last_asked_at
     FROM rag_search_logs l LEFT JOIN rag_search_feedback f ON f.project_id = l.project_id AND f.request_id = l.request_id
     WHERE l.project_id = $1 AND l.created_at >= now() - make_interval(days => $2) AND l.query_redacted IS NOT NULL
@@ -201,8 +206,8 @@ export async function websiteQuestions(db: PlatformDb | ProjectDb, projectId: st
   })
   const top = await db.query<Row>(`${base} ORDER BY asked DESC, last_asked_at DESC LIMIT $3`, [projectId, days, limit])
   const unanswered = await db.query<Row>(
-    `${base} HAVING count(*) FILTER (WHERE l.status = 'no_answer') > 0 OR count(f.rating) FILTER (WHERE f.rating = -1) > 0
-     ORDER BY count(*) FILTER (WHERE l.status = 'no_answer') + count(f.rating) FILTER (WHERE f.rating = -1) DESC, last_asked_at DESC LIMIT $3`,
+    `${base} HAVING count(*) FILTER (WHERE ${NOT_FOUND}) > 0 OR count(f.rating) FILTER (WHERE f.rating = -1) > 0
+     ORDER BY count(*) FILTER (WHERE ${NOT_FOUND}) + count(f.rating) FILTER (WHERE f.rating = -1) DESC, last_asked_at DESC LIMIT $3`,
     [projectId, days, limit],
   )
   return { top: top.rows.map(map), unanswered: unanswered.rows.map(map) }

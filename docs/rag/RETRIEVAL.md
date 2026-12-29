@@ -23,7 +23,7 @@ Content-Type: application/json
 }
 ```
 
-**When the content has no answer:** `grounded: false`, `citations: []`, and the fixed answer *"The indexed content doesn't contain enough information to answer this question."*
+**When the content has no answer:** `grounded: false` and the fixed answer *"I couldn't find an answer to that on the {website name} website."* (the name set in the dashboard; "this website" without one). When the model declines but names sources that are about what was asked (`related_ids`), up to three of those pages come as `citations` and the answer adds *"These pages may help."* (ADR-068); otherwise `citations: []`.
 
 **Errors** use the uniform shape `{ "error": { "code", "message", "requestId" } }`:
 

@@ -29,8 +29,13 @@ const IV_BYTES = 12
 const TAG_BYTES = 16
 const TOKEN_RE = /^cv1\.[A-Za-z0-9_-]+$/
 
-/** One earlier turn: the question, the answer as plain text, and the standalone question used to search, if rewritten. */
-export type Turn = { q: string; a: string; s?: string }
+/**
+ * One earlier turn: the question, the answer as plain text, the standalone question used to search (if rewritten),
+ * and the pages the answer cited (their IDs within this website, at most three), which a follow-up searches first.
+ */
+export type Turn = { q: string; a: string; s?: string; p?: string[] }
+
+export const MAX_TURN_PAGES = 3
 
 export type Conversation = {
   id: string
@@ -51,7 +56,13 @@ const payload = z
     n: z.number().int().min(1),
     st: z.number().int(),
     exp: z.number().int(),
-    h: z.array(z.object({ q: z.string().max(500), a: z.string().max(HISTORY_ANSWER_CHARS), s: z.string().max(500).optional() }).strict()).max(HISTORY_TURNS),
+    h: z
+      .array(
+        z
+          .object({ q: z.string().max(500), a: z.string().max(HISTORY_ANSWER_CHARS), s: z.string().max(500).optional(), p: z.array(z.string().regex(/^\d{1,19}$/)).max(MAX_TURN_PAGES).optional() })
+          .strict(),
+      )
+      .max(HISTORY_TURNS),
   })
   .strict()
 
@@ -83,7 +94,8 @@ export function historyAnswer(answer: string): string {
 
 /** The conversation after one more answered turn; only the last HISTORY_TURNS are kept. */
 export function withTurn(c: Conversation, t: Turn): Conversation {
-  const turn: Turn = { q: t.q.slice(0, 500), a: historyAnswer(t.a), ...(t.s ? { s: t.s.slice(0, 500) } : {}) }
+  const pages = t.p?.filter((id) => /^\d{1,19}$/.test(id)).slice(0, MAX_TURN_PAGES)
+  const turn: Turn = { q: t.q.slice(0, 500), a: historyAnswer(t.a), ...(t.s ? { s: t.s.slice(0, 500) } : {}), ...(pages?.length ? { p: pages } : {}) }
   return { ...c, turn: c.turn + 1, history: [...c.history, turn].slice(-HISTORY_TURNS) }
 }
 

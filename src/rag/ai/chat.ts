@@ -170,12 +170,22 @@ export async function reserveChatBudget(
   clientId: string,
   budget = chatBudgetFromEnv(),
   env: Record<string, string | undefined> = process.env,
+  /**
+   * What the call counts against. Every call counts against the platform's per-minute limit (the provider's rate).
+   * An answer also counts against the client's daily share and the platform's daily cost guard. A search's routing
+   * call (small, retrieval/intent.ts) counts against neither, and its second answer after a broader search not
+   * against the client's share: a search is one answer for the client, however many calls it takes.
+   */
+  counts: { clientShare?: boolean; daily?: boolean } = {},
 ): Promise<{ ok: true } | { ok: false; retryAfterSeconds: number }> {
-  const share = projectDailyCap(env.AI_CHAT_CLIENT_RPD || env.AI_CHAT_PROJECT_RPD, Math.ceil(budget.requestsPerDay / 10))
-  const mine = await consumeRateLimit(`client:${clientId}:chat:day`, share, 86_400)
-  if (!mine.allowed) return { ok: false, retryAfterSeconds: mine.retryAfterSeconds }
+  if (counts.clientShare !== false) {
+    const share = projectDailyCap(env.AI_CHAT_CLIENT_RPD || env.AI_CHAT_PROJECT_RPD, Math.ceil(budget.requestsPerDay / 10))
+    const mine = await consumeRateLimit(`client:${clientId}:chat:day`, share, 86_400)
+    if (!mine.allowed) return { ok: false, retryAfterSeconds: mine.retryAfterSeconds }
+  }
   const minute = await consumeRateLimit('global:chat:requests', budget.requestsPerMinute, 60)
   if (!minute.allowed) return { ok: false, retryAfterSeconds: minute.retryAfterSeconds }
+  if (counts.daily === false) return { ok: true }
   const day = await consumeRateLimit('global:chat:requests:day', budget.requestsPerDay, 86_400)
   if (!day.allowed) {
     // Every client is refused until 00:00 UTC: worth an alert (RUNBOOK §5).

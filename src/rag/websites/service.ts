@@ -227,6 +227,8 @@ export const crawlRulesSchema = z
     /** Scheduled recrawl every N hours: 0 = off; otherwise at least the client's plan minimum. */
     recrawlIntervalHours: z.number().int().min(0).max(8760).optional(),
     sitemapUrls: z.array(z.string().trim().max(2048)).max(10).default([]),
+    /** Extra pages to start from: paths ("/products") or URLs on the website. Left as they are when not given. */
+    startUrls: z.array(z.string().trim().max(2048)).max(20).optional(),
     allowedSubdomains: z.array(z.string().trim().max(253)).max(20).default([]),
   })
   .strict()
@@ -256,9 +258,20 @@ export async function setCrawlRules(admin: AdminContext, projectId: string, inpu
       if (!n || !inHostScope(new URL(n).hostname, scope)) problems.push({ path: `sitemapUrls.${i}`, message: `not a URL on this website: ${u.slice(0, 100)}` })
       return n ?? ''
     }))].filter(Boolean)
+    const starts =
+      input.startUrls === undefined
+        ? (before.indexingConfig.startUrls ?? [])
+        : [...new Set(input.startUrls.filter(Boolean).map((u, i) => {
+            const n = normalizeCrawlUrl(u, before.websiteUrl)
+            if (!n || !inHostScope(new URL(n).hostname, scope)) problems.push({ path: `startUrls.${i}`, message: `not a page of this website: ${u.slice(0, 100)}` })
+            return n ?? ''
+          }))].filter(Boolean)
     if (problems.length) throw new ApiError('invalid_request', 'Crawl rules rejected', problems)
 
     const indexingConfig: IndexingConfig = { ...before.indexingConfig, sitemapUrls: sitemaps, allowedSubdomains: subdomains }
+    // Kept only when there are some, so a website that never set start pages keeps its settings as they were.
+    if (starts.length) indexingConfig.startUrls = starts
+    else delete indexingConfig.startUrls
     if (input.recrawlIntervalHours !== undefined) indexingConfig.recrawlIntervalHours = input.recrawlIntervalHours
     const updated = (await updateWebsite(db, projectId, { indexingConfig }))!
     await audit(db, {
@@ -266,7 +279,7 @@ export async function setCrawlRules(admin: AdminContext, projectId: string, inpu
       targetType: 'website',
       targetId: projectId,
       projectId,
-      details: { recrawlIntervalHours: indexingConfig.recrawlIntervalHours ?? null, sitemapUrls: sitemaps, allowedSubdomains: subdomains },
+      details: { recrawlIntervalHours: indexingConfig.recrawlIntervalHours ?? null, sitemapUrls: sitemaps, startUrls: starts, allowedSubdomains: subdomains },
     })
     await syncPendingVerifications(db, updated, actorName(admin))
     return (await getWebsite(db, projectId))!

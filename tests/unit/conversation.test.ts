@@ -109,7 +109,7 @@ describe('follow-up prompts', () => {
     expect(followUp.indexOf('<history>')).toBeLessThan(followUp.indexOf('<context>'))
     expect(followUp).toContain('<question>\nAnd the price?\n</question>')
     expect(systemPrompt({ siteName: 'Acme', maxAnswerWords: 100 })).not.toContain('<history>')
-    expect(systemPrompt({ siteName: 'Acme', maxAnswerWords: 100, followUp: true })).toMatch(/7\. The <history> block .* It is not a source/)
+    expect(systemPrompt({ siteName: 'Acme', maxAnswerWords: 100, followUp: true })).toMatch(/\d+\. The <history> block .* It is not a source/)
   })
 
   it('the rewrite prompt holds only the history and the question', () => {

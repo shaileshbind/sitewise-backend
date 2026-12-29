@@ -23,9 +23,10 @@ docker compose up -d          # Postgres + pgvector on 127.0.0.1:5440
 cp .env.example .env          # then fill in the values
 npm install
 npm run migrate
-npm run dev                   # http://localhost:3003 (admin panel at /admin)
-npm run worker                # crawling, indexing and scheduled jobs (separate terminal)
+npm run dev                   # http://localhost:3003 (admin panel at /admin) + the worker (crawling, indexing, scheduled jobs)
 ```
+
+`npm run dev` and `npm run start` run the API and the worker together, with their logs prefixed `[web]` and `[worker]`. To run one alone: `npm run dev:web` or `npm run start:web` (API only), `npm run worker` (worker only).
 
 More run and test instructions: [`docs/rag/PROGRESS.md`](docs/rag/PROGRESS.md#how-to-run). The docs were written when backend and frontend shared one repository, so their `backend/…` paths are this repository's root.
 

@@ -33,6 +33,10 @@ const model: ChatProvider = {
   model: 'fake-chat',
   async generate(req) {
     if (chatFails) throw new ChatError('generation provider returned HTTP 503', true, 503)
+    // The search's routing call (retrieval/intent.ts): keeps the question as it is.
+    if ('question' in ((req.jsonSchema as { properties?: object }).properties ?? {})) {
+      return { text: JSON.stringify({ question: /<question>\n([\s\S]*?)\n<\/question>/.exec(req.user)![1] }), promptTokens: 40, completionTokens: 10 }
+    }
     const m = /<source id="(c\d+)">\n[\s\S]*?\n---\n([\s\S]*?)\n<\/source>/.exec(req.user)
     const sentence = m?.[2]!.split(/(?<=\.)\s/)[0] ?? ''
     return { text: JSON.stringify({ answerable: !!m, answer: m ? `${sentence} [${m[1]}]` : '', cited_ids: m ? [m[1]] : [] }), promptTokens: 100, completionTokens: 20 }
@@ -218,9 +222,11 @@ describe('widget config', () => {
     expect(res.status).toBe(200)
     expect(res.headers.get('access-control-allow-origin')).toBe(SHOP)
     expect(res.headers.get('access-control-expose-headers')).toBe('x-request-id, retry-after')
+    // Until an admin sets them, the brand, topics and starter questions come from the site's own pages.
     expect(await res.json()).toEqual({
       website: { name: 'Acme' },
-      widget: expect.objectContaining({ assistantName: 'Site assistant', theme: 'auto', position: 'bottom-right', suggestedQuestions: [], logoUrl: null }),
+      widget: expect.objectContaining({ assistantName: 'Site assistant', theme: 'auto', position: 'bottom-right', suggestedQuestions: expect.any(Array), logoUrl: null }),
+      assistant: expect.objectContaining({ brandName: expect.any(String), assistantName: expect.stringMatching(/AI assistant$/), helpTopics: expect.any(Array) }),
       limits: { maxQueryChars: 500 },
       streaming: true,
     })
@@ -250,7 +256,10 @@ describe('streamed answers (SSE)', () => {
     expect(ev.at(-1)![1]).toEqual({
       requestId: res.headers.get('x-request-id'),
       insufficientContext: false,
-      usage: { inputTokens: 100, outputTokens: 20, estimated: false },
+      answerType: 'answer',
+      relatedQuestions: [],
+      // The answer's tokens and the routing call's.
+      usage: { inputTokens: 140, outputTokens: 30, estimated: false },
       conversation: { id: expect.any(String), turn: 1, token: expect.stringMatching(/^cv1\./) },
     })
     // A follow-up streams the same way; an expired conversation is refused before the stream opens.

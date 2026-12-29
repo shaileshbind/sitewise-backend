@@ -98,8 +98,20 @@ const COLUMNS = `w.project_id, w.client_id, c.name AS client_name, c.status AS c
 /** SELECT of website rows from `source` (a table or a CTE named in the statement), with the owning client. */
 const selectFrom = (source: string) => `SELECT ${COLUMNS} FROM ${source} w LEFT JOIN rag_clients c ON c.client_id = w.client_id`
 
+/**
+ * Stored settings are read leniently: a key this code doesn't know is dropped, not refused. During an upgrade, the
+ * previous release (a worker not yet restarted) reads rows the new release wrote; refusing them would stop its every
+ * job. Writes still go through the strict schemas, so nothing unknown is ever stored by mistake.
+ */
+const stored = {
+  ai: aiConfigSchema.strip(),
+  indexing: indexingConfigSchema.strip(),
+  retrieval: retrievalConfigSchema.strip(),
+  widget: widgetConfigSchema.strip(),
+}
+
 function toWebsite(r: WebsiteRow): Website {
-  const indexingConfig = indexingConfigSchema.parse(r.indexing_config)
+  const indexingConfig = stored.indexing.parse(r.indexing_config)
   const cov = coverage({ websiteHost: r.website_host, includeSubdomains: r.include_subdomains, indexingConfig }, r.verified_records)
   return {
     projectId: r.project_id,
@@ -114,10 +126,10 @@ function toWebsite(r: WebsiteRow): Website {
     includeSubdomains: r.include_subdomains,
     status: r.status,
     allowedOrigins: r.allowed_origins,
-    aiConfig: aiConfigSchema.parse(r.ai_config),
+    aiConfig: stored.ai.parse(r.ai_config),
     indexingConfig,
-    retrievalConfig: retrievalConfigSchema.parse(r.retrieval_config),
-    widgetConfig: widgetConfigSchema.parse(r.widget_config),
+    retrievalConfig: stored.retrieval.parse(r.retrieval_config),
+    widgetConfig: stored.widget.parse(r.widget_config),
     quotaMonthlyRequests: r.quota_monthly_requests,
     quotaMonthlyTokens: r.quota_monthly_tokens === null ? null : Number(r.quota_monthly_tokens),
     quotaSoftPct: r.quota_soft_pct,

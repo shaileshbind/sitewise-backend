@@ -98,6 +98,12 @@ export type ReadPage = {
  * Extracts a fetched HTML page, rendering it first when the website's setting asks for it. Rendering never makes a
  * page worse: if it fails, or yields less text than the HTML as served, the unrendered page is used.
  */
+/**
+ * Websites that set nothing get automatic rendering: a page whose HTML has almost no text (its content is drawn by
+ * scripts, like a product catalogue built in the browser) is rendered; every other page is read as served.
+ */
+export const DEFAULT_RENDERING: RenderMode = 'auto'
+
 export async function readFetchedPage(
   res: SafeResponse,
   opts: { website: Pick<Website, 'projectId' | 'indexingConfig'>; rules: RobotsRules; userAgent: string; deps: PageReadDeps },
@@ -105,7 +111,7 @@ export async function readFetchedPage(
   const html = res.body.toString('utf8')
   const extract = (source: string) => extractPage(source, res.url, { xRobotsTag: res.xRobotsTag, botToken: productToken(opts.userAgent) })
   const page = extract(html)
-  if (!needsRendering(opts.website.indexingConfig.rendering ?? 'static', html, page)) return { page, rendered: false, note: null }
+  if (!needsRendering(opts.website.indexingConfig.rendering ?? DEFAULT_RENDERING, html, page)) return { page, rendered: false, note: null }
   const renderer = opts.deps.renderer
   if (!renderer) return { page, rendered: false, note: 'not rendered: JavaScript rendering is off on this worker' }
 

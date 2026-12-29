@@ -39,6 +39,10 @@ const model: ChatProvider = {
   provider: 'bedrock',
   model: 'fake-chat',
   async generate(req) {
+    // The search's routing call (retrieval/intent.ts): keeps the question as it is.
+    if ('question' in ((req.jsonSchema as { properties?: object }).properties ?? {})) {
+      return { text: JSON.stringify({ question: /<question>\n([\s\S]*?)\n<\/question>/.exec(req.user)![1] }), promptTokens: 40, completionTokens: 10 }
+    }
     const q = words(/<question>\n([\s\S]*?)\n<\/question>/.exec(req.user)![1]!)
     let best: { id: string; text: string; score: number } | null = null
     for (const m of req.user.matchAll(/<source id="(c\d+)">\n[\s\S]*?\n---\n([\s\S]*?)\n<\/source>/g)) {
@@ -149,8 +153,9 @@ describe('end to end', () => {
     const w = await websiteAnalytics(adminCtx(), id, range)
     expect(w.totals.searches).toEqual({ answered: 2, noAnswer: 0, errors: 0, total: 2 })
     expect(w.totals.feedback).toEqual({ up: 1, down: 0 })
-    // Two answers at the fake model's 100 in / 20 out; query and page embeddings are estimates (no provider count).
-    expect(w.totals.tokens).toMatchObject({ input: 200, output: 40 })
+    // Two answers at the fake model's 100 in / 20 out and two routing calls at 40 / 10; query and page embeddings are
+    // estimates (no provider count).
+    expect(w.totals.tokens).toMatchObject({ input: 280, output: 60 })
     expect(w.totals.tokens.estimatedInput).toBeGreaterThan(0)
     // The token's search counts against the secret key that minted it.
     const byKey = Object.fromEntries(w.byKey.map((k) => [k.key, k.searches.total]))
@@ -161,6 +166,8 @@ describe('end to end', () => {
       'embed_query/token',
       'generate/publishable',
       'generate/token',
+      'rewrite_query/publishable',
+      'rewrite_query/token',
     ])
 
     const q = await questionsFor(adminCtx(), id)

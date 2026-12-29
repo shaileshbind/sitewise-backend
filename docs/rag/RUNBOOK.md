@@ -6,7 +6,7 @@ How to run, watch and repair the platform. Commands run in `backend/` unless not
 
 | Process | Command | Notes |
 | --- | --- | --- |
-| Backend (admin API, search API, webhooks, Payload sign-in) | `npm run build && npm run start` (port 3003) | Stateless; run several behind a load balancer if needed |
+| Backend (admin API, search API, webhooks, Payload sign-in) | `npm run build && npm run start:web` (port 3003; `npm run start` also starts a worker) | Stateless; run several behind a load balancer if needed |
 | Worker (crawls, CMS sync, indexing, scheduled jobs) | `npm run worker` | Run at least one. Several are safe: pg-boss shares jobs through Postgres |
 | Dashboard | in `frontend/`: `npm run build && npm run start` (port 3001) | Talks only to the backend, server to server |
 | PostgreSQL 18 + pgvector ≥ 0.8 | managed service or `docker compose up -d` locally | The app connects as `rag_app`, never as a superuser |

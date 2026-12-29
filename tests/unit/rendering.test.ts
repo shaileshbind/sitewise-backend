@@ -6,7 +6,8 @@ import { parseRobots } from '@/rag/crawler/robots'
 import type { SafeResponse } from '@/rag/net/safeFetch'
 
 const UA = 'TestBot/1.0'
-const long = (topic: string) => `<p>${`${topic} is explained here at length, with prices, delivery times and support details. `.repeat(6)}</p>`
+// Six different sentences: one sentence repeated is read as a marquee and kept once (extract.ts dropRepeats).
+const long = (topic: string) => `<p>${[1, 2, 3, 4, 5, 6].map((n) => `${topic}, part ${n}, is explained here at length, with prices, delivery times and support details.`).join(' ')}</p>`
 const shell = '<html><head><title>App</title></head><body><div id="root"></div><script src="/app.js"></script></body></html>'
 const serverRendered = `<html><head><title>Docs</title></head><body><main>${long('The product')}</main><script src="/app.js"></script></body></html>`
 
@@ -77,11 +78,14 @@ describe('readFetchedPage', () => {
     expect(renderer.inputs[0]!.isAllowed('https://cdn.example/private/lib.js')).toBe(true)
   })
 
-  it('static (the default) never calls the renderer', async () => {
+  it('static never calls the renderer; the default (auto) renders only a page with almost no text', async () => {
     const renderer = fakeRenderer(rendered)
-    const out = await readFetchedPage(response(shell), { website: website(), rules, userAgent: UA, deps: { renderer } })
+    const out = await readFetchedPage(response(shell), { website: website('static'), rules, userAgent: UA, deps: { renderer } })
     expect(out).toMatchObject({ rendered: false, note: null })
     expect(renderer.inputs).toHaveLength(0)
+    await readFetchedPage(response(serverRendered), { website: website(), rules, userAgent: UA, deps: { renderer } })
+    expect(renderer.inputs).toHaveLength(0)
+    expect((await readFetchedPage(response(shell), { website: website(), rules, userAgent: UA, deps: { renderer } })).rendered).toBe(true)
   })
 
   it('without a renderer, or when rendering fails, the page as served is used and the reason noted', async () => {

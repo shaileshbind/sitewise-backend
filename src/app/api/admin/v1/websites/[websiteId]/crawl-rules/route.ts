@@ -12,12 +12,13 @@ type Params = { websiteId: string }
 async function view(db: PlatformDb, website: Website) {
   return {
     sitemapUrls: website.indexingConfig.sitemapUrls ?? [],
+    startUrls: website.indexingConfig.startUrls ?? [],
     allowedSubdomains: website.indexingConfig.allowedSubdomains ?? [],
     schedule: await crawlSchedule(db, website.projectId),
   }
 }
 
-/** Schedule, extra sitemaps and allowed subdomains (PLAN_V2 §10). */
+/** Schedule, extra sitemaps, start pages and allowed subdomains (PLAN_V2 §10). */
 export const GET = adminRoute<Params>('crawl-rules.get', async ({ params, admin }) => {
   const { projectId } = parseParams(websiteIdParam, params)
   return withPlatformTx(admin, async (db) => {

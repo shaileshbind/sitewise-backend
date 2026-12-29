@@ -381,7 +381,7 @@ One form, **Save settings**. An empty field in *Answers*, *Retrieval* or *Crawli
 | --- | --- |
 | **Website** | Name. Website URL (changing it re-checks the address, and a new host needs new proof of ownership). Technical contact. **Also crawl subdomains** (needs DNS verification). **Store full answers in search logs** (off: only redacted questions are kept). |
 | **Quotas** | Monthly searches, Monthly AI tokens (empty = no limit for this website; the client's plan limits still apply), Alert at % of quota. |
-| **Answers** | Answer model (empty = the platform default; must be allowed by the client's plan). Temperature (default 0.2). Max answer tokens (default 512). **Extra instructions**: style guidance such as tone or brand name; it can't override the grounding or safety rules. |
+| **Answers** | Answer model (empty = the platform default; must be allowed by the client's plan). Temperature (default 0, so the same question gets the same answer). Max answer tokens (default 512). **Extra instructions**: style guidance such as tone or brand name; it can't override the grounding or safety rules. |
 | **Retrieval** | **Similarity threshold** (off until calibrated with `npm run calibrate`). **Sources per answer** (default 8). **Max chunks per page** (default 2). |
 | **Crawling and indexing** | Max pages, Max link depth, Misses before a removed page is deleted (default 3), Full-text language (automatic from the page language by default), **JavaScript rendering** (see below). The schedule, sitemaps, subdomains and exclusions are on the Crawler tab. |
 

@@ -1,5 +1,3 @@
-import { z } from 'zod'
-
 import { reserveQueryEmbedBudget } from '../ai/budget'
 import { ChatError, chatProviderFor, reserveChatBudget, type ChatProvider, type ChatResult } from '../ai/chat'
 import { embedQueryWithUsage, EmbeddingError } from '../ai/embeddings'
@@ -13,15 +11,19 @@ import { canServe, getOwnWebsite, isBeingDeleted, type Website } from '../db/rep
 import { addUsage, currentPeriod, getUsageCounter, insertSearchLog, markSoftAlert } from '../db/repositories/search'
 import { ensureClientScope, withProjectTx } from '../db/tx'
 import { chatModelAllowed } from '../domain/limits'
+import { siteAnalysisFor } from '../domain/siteAnalysis'
+import { publicUrlOf, siteProfile, type SiteProfile } from '../domain/siteProfile'
 import { ApiError } from '../http/errors'
 import { consumeRateLimit } from '../http/rateLimit'
 import { log } from '../logging/logger'
 import type { ProjectContext } from '../tenancy/context'
-import { finaliseAnswer, NO_ANSWER, type Citation } from './answer'
-import { projectTextConfigs, selectChunks, type RetrievedChunk } from './hybrid'
+import { answerTypeOf, finaliseAnswer, noAnswerText, type AnswerType, type Citation, type FinalAnswer } from './answer'
+import { expandToSections, fuseRankings, pagesForPeriod, pagesMatchingAll, passagesOfPages, projectTextConfigs, selectChunks, type RetrievedChunk } from './hybrid'
+import { CLASSIFY_JSON_SCHEMA, classifierSystemPrompt, classifierUserPrompt, defaultClassification, languageName, parseClassification, type Classification, type Intent } from './intent'
 import { searchProvider } from './provider'
-import { ANSWER_JSON_SCHEMA, buildContext, REWRITE_JSON_SCHEMA, REWRITE_SYSTEM_PROMPT, rewritePrompt, systemPrompt, userPrompt } from './prompt'
+import { ANSWER_JSON_SCHEMA, answerLanguage, buildContext, DEFAULT_CONTEXT_TOKENS, LIST_CONTEXT_TOKENS, systemPrompt, userPrompt, type LabelledSource } from './prompt'
 import { redactQuery } from './redact'
+import { greetingBack, readSmallTalk, smallTalkAnswer, type SmallTalk } from './smallTalk'
 
 /**
  * One search, end to end (section 10). The project comes only from the context (built from a verified credential
@@ -58,10 +60,21 @@ export type SearchUsage = { inputTokens: number; outputTokens: number; estimated
 
 export type RetrievedForDebug = { id: string; chunkId: string; documentId: string; title: string | null; url: string; similarity: number | null; keywordRank: number | null; rrf: number; snippet: string }
 
+/** Milliseconds per stage of one search (debug): routing and the first search run side by side. */
+export type SearchTimings = { classifyMs?: number; firstSearchMs?: number; searchMs?: number; generateMs?: number; retryMs?: number; totalMs?: number }
+
 export type SearchResult = {
   answer: string
   grounded: boolean
+  /** Small talk or a question about the assistant, answered with fixed text without a search (./smallTalk). */
+  smallTalk?: boolean
+  /** What kind of reply this is (./answer AnswerType): callers show "no answer found" only for `not_found`. */
+  answerType: AnswerType
+  /** What the router read the message as (./intent), or null when it wasn't asked. */
+  intent: Intent | null
   citations: Citation[]
+  /** Up to three questions the visitor might ask next, answerable from the same pages. */
+  relatedQuestions: string[]
   usage: SearchUsage
   /** Send `conversation.token` with the next question to ask a follow-up. */
   conversation: ConversationRef
@@ -72,8 +85,13 @@ export type SearchResult = {
     completionTokens: number
     threshold: number | null
     topSimilarity: number | null
-    /** A follow-up's question as rewritten for the search, or null. */
+    /** The question as rewritten for the search, or null. */
     standaloneQuery: string | null
+    intent?: Intent | null
+    classification?: Classification
+    /** Every query searched. */
+    queries?: string[]
+    timings?: SearchTimings
   }
 }
 
@@ -186,6 +204,20 @@ export type Retrieval = {
  * and apply the client's similarity threshold (none until calibrated).
  */
 export async function retrieveForQuery(ctx: ProjectContext, client: Website, query: string, by: UsageAttribution = { via: 'playground', credentialId: null }): Promise<Retrieval> {
+  const { retrieved, queryTokens } = await embedAndSearch(ctx, client, query, by)
+  const selected = selectChunks(retrieved, { perDocument: client.retrievalConfig.perDocumentLimit ?? 2, topK: client.retrievalConfig.topK ?? 8 })
+  return { retrieved, selected, ...thresholdOf(client, selected), queryTokens }
+}
+
+/** The client's similarity threshold (none until calibrated) against the best similarity among the chosen passages. */
+function thresholdOf(client: Website, selected: RetrievedChunk[]): Pick<Retrieval, 'threshold' | 'topSimilarity' | 'meetsThreshold'> {
+  const threshold = client.retrievalConfig.similarityThreshold ?? null
+  const topSimilarity = selected.reduce<number | null>((m, c) => (c.similarity !== null && (m === null || c.similarity > m) ? c.similarity : m), null)
+  return { threshold, topSimilarity, meetsThreshold: threshold === null || (topSimilarity !== null && topSimilarity >= threshold) }
+}
+
+/** Steps 3–4 for one query: its embedding (within budget, usage recorded) and the hybrid search, ranked. */
+async function embedAndSearch(ctx: ProjectContext, client: Website, query: string, by: UsageAttribution): Promise<{ retrieved: RetrievedChunk[]; queryTokens: number }> {
   const space = await withProjectTx(ctx, (db) => getSpace(db, client.activeEmbeddingSpace))
   if (!space) throw unavailable()
   const embedder = embeddingProviderFor(space)
@@ -211,38 +243,38 @@ export async function retrieveForQuery(ctx: ProjectContext, client: Website, que
     const configs = await projectTextConfigs(db)
     return searchProvider().search(db, space, queryVector, query, { candidates: 40, limit: 24, textSearchConfigs: configs })
   })
-  const selected = selectChunks(retrieved, { perDocument: client.retrievalConfig.perDocumentLimit ?? 2, topK: client.retrievalConfig.topK ?? 8 })
-  const threshold = client.retrievalConfig.similarityThreshold ?? null
-  const topSimilarity = selected.reduce<number | null>((m, c) => (c.similarity !== null && (m === null || c.similarity > m) ? c.similarity : m), null)
-  const meetsThreshold = threshold === null || (topSimilarity !== null && topSimilarity >= threshold)
-  return { retrieved, selected, threshold, topSimilarity, meetsThreshold, queryTokens }
+  return { retrieved, queryTokens }
 }
 
 type Spent = { promptTokens: number; completionTokens: number }
-type Rewrite = Spent & { query: string; rewritten: boolean }
+const NOTHING_SPENT: Spent = { promptTokens: 0, completionTokens: 0 }
+const addSpent = (a: Spent, b: Spent): Spent => ({ promptTokens: a.promptTokens + b.promptTokens, completionTokens: a.completionTokens + b.completionTokens })
 
-const rewriteOutput = z.object({ question: z.string().max(5_000) })
-
-/** The earlier question and this one, searched together (the rewrite's fallback); the start is cut to fit. */
+/** The earlier question and this one, searched together (a follow-up's fallback); the start is cut to fit. */
 const joinQuestions = (earlier: string, question: string) => normaliseQueryText(`${earlier} ${question}`).slice(-MAX_QUERY_CHARS).trim()
 
+/** Classification waits at most this long; the search for the question as asked goes on without it. */
+const CLASSIFY_TIMEOUT_MS = 4_000
+
 /**
- * A follow-up's standalone search question (ADR-065): one short call to the answer model resolves "it", "that one"
- * and so on from the earlier turns. The result is only used to search. If the call can't be made (budget, provider)
- * or gives nothing usable, the earlier question and this one are searched together: a follow-up never fails because
- * of its rewrite. Tokens are recorded and metered like an answer's.
+ * Intent routing (./intent): one short call to the answer model, side by side with the search for the question as
+ * asked. It also resolves a follow-up into a standalone question (ADR-065). If the call can't be made (budget,
+ * provider, timeout) or gives nothing usable, the question is an ordinary site question, and a follow-up is searched
+ * together with the earlier question: a search never fails because of its routing. Tokens are recorded and metered
+ * like an answer's.
  */
-async function rewriteFollowUp(
+async function classifyQuestion(
   ctx: ProjectContext,
   chatFor: () => ChatProvider,
   clientId: string,
   question: string,
   history: readonly Turn[],
+  profile: SiteProfile,
   attribution: UsageAttribution,
   signal?: AbortSignal,
-): Promise<Rewrite> {
-  const last = history[history.length - 1]!
-  const fallback = (spent: Spent = { promptTokens: 0, completionTokens: 0 }): Rewrite => ({ query: joinQuestions(last.s ?? last.q, question), ...spent, rewritten: false })
+): Promise<{ cls: Classification; spent: Spent }> {
+  const last = history[history.length - 1]
+  const fallback = (spent: Spent = NOTHING_SPENT) => ({ cls: defaultClassification(last ? joinQuestions(last.s ?? last.q, question) : question), spent })
   let chat: ChatProvider
   try {
     chat = chatFor()
@@ -253,53 +285,101 @@ async function rewriteFollowUp(
     withProjectTx(ctx, (db) =>
       recordUsage(db, { kind: 'rewrite_query', provider: chat.provider, model: chat.model, requests: 1, inputTokens: spent.promptTokens, outputTokens: spent.completionTokens, ...attribution }),
     )
-  if (!(await reserveChatBudget(clientId)).ok) return fallback()
+  // A small call: the provider rate counts it, the client's daily answers and the daily cost guard don't.
+  if (!(await reserveChatBudget(clientId, undefined, undefined, { clientShare: false, daily: false })).ok) return fallback()
+  const deadline = AbortSignal.timeout(CLASSIFY_TIMEOUT_MS)
   let res: ChatResult
   try {
-    res = await chat.generate({ system: REWRITE_SYSTEM_PROMPT, user: rewritePrompt(question, history), temperature: 0, maxOutputTokens: 256, jsonSchema: REWRITE_JSON_SCHEMA, signal })
+    res = await chat.generate({
+      system: classifierSystemPrompt({ brandName: profile.brandName, mainLanguage: languageName(profile.language) }),
+      user: classifierUserPrompt(question, history),
+      temperature: 0,
+      maxOutputTokens: 400,
+      jsonSchema: CLASSIFY_JSON_SCHEMA,
+      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+    })
   } catch (err) {
     const spent = err instanceof ChatError && err.usage ? err.usage : undefined
     if (spent) await record(spent)
-    if (!(err instanceof EmbeddingError) && !(err instanceof ProviderUnavailableError) && !signal?.aborted) log.error('question rewrite failed', { projectId: ctx.projectId, err })
+    if (deadline.aborted) log.warn('question classification timed out', { projectId: ctx.projectId })
+    else if (!(err instanceof EmbeddingError) && !(err instanceof ProviderUnavailableError) && !signal?.aborted) log.error('question classification failed', { projectId: ctx.projectId, err })
     return fallback(spent)
   }
   const spent = { promptTokens: res.promptTokens, completionTokens: res.completionTokens }
   await record(spent)
-  try {
-    const rewritten = normaliseQueryText(rewriteOutput.parse(JSON.parse(res.text)).question).slice(0, MAX_QUERY_CHARS).trim()
-    return rewritten ? { query: rewritten, ...spent, rewritten: true } : fallback(spent)
-  } catch {
-    return fallback(spent)
-  }
+  const cls = parseClassification(res.text, question)
+  if (!cls) return fallback(spent)
+  return { cls: { ...cls, standaloneQuery: normaliseQueryText(cls.standaloneQuery).slice(0, MAX_QUERY_CHARS) || question }, spent }
+}
+
+/** How many passages a kind of question gets, how many from one page, the context budget, and parent expansion. */
+type SelectionMode = { topK: number; perDocument: number; budgetTokens: number; expand: boolean; maxChars?: number }
+
+function selectionMode(client: Website, intent: Intent): SelectionMode {
+  if (intent === 'list_or_compare') return { topK: 20, perDocument: 1, budgetTokens: LIST_CONTEXT_TOKENS, expand: false, maxChars: 1_000 }
+  if (intent === 'buyer_need') return { topK: 10, perDocument: 1, budgetTokens: DEFAULT_CONTEXT_TOKENS, expand: true }
+  return { topK: client.retrievalConfig.topK ?? 8, perDocument: client.retrievalConfig.perDocumentLimit ?? 2, budgetTokens: DEFAULT_CONTEXT_TOKENS, expand: true }
+}
+
+/** Shared words of two queries over all their words (Jaccard), ignoring case and punctuation. */
+function wordOverlap(a: string, b: string): number {
+  const words = (s: string) => new Set(s.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
+  const x = words(a)
+  const y = words(b)
+  const shared = [...x].filter((w) => y.has(w)).length
+  return x.size + y.size === 0 ? 1 : shared / (x.size + y.size - shared)
+}
+
+/** Distinct queries worth a search of their own: not the one already searched, at most three. */
+function extraQueries(candidates: string[], searched: string): string[] {
+  const fold = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+  const seen = new Set([fold(searched)])
+  return candidates.filter((q) => q && !seen.has(fold(q)) && seen.add(fold(q))).slice(0, 3)
 }
 
 export async function runSearch(ctx: ProjectContext, rawQuery: string, o: SearchOptions): Promise<SearchResult> {
   const started = Date.now()
   const query = cleanQuery(rawQuery)
-  const { client, owner } = await withProjectTx(ctx, async (db) => ({ client: await getOwnWebsite(db), owner: await getOwnClient(db) }))
+  const { client, owner, found } = await withProjectTx(ctx, async (db) => {
+    const website = await getOwnWebsite(db)
+    // What the website says about itself (brand, contact, public address, topics): read from its own pages.
+    return { client: website, owner: await getOwnClient(db), found: website ? await siteAnalysisFor(db, [new URL(website.websiteUrl).origin]) : undefined }
+  })
   // Public searches need both the website and its client active; the admin playground works on any website that
   // isn't being deleted, so a pending client's index can be tried before launch.
   if (!client || !owner || (o.channel === 'api' ? !canServe(client) : isBeingDeleted(client))) throw new ApiError('client_inactive', 'This site is not active.')
-  if (o.channel === 'api') await checkQuota(ctx, client, owner)
+  const profile = siteProfile(client, found)
+  // Small talk costs nothing, so it is answered even over the quota and isn't counted against it. A greeting with a
+  // question after it ("hi, where are you?") is a question: searched without the greeting, and greeted back.
+  const reading = readSmallTalk(query)
+  const talk = reading && !reading.question ? reading : null
+  if (o.channel === 'api' && !talk) await checkQuota(ctx, client, owner)
+  const question = reading?.question ?? query
+  const greetBack = reading?.question ? greetingBack(reading.greeting) : null
 
   // A follow-up continues its conversation; any other question starts one (ADR-065).
   const convo = o.conversation ?? newConversation()
   const history = convo.history
-  /** A follow-up's question as the model rewrote it for the search: logged and kept in the history. */
+  /** The question as the router rewrote it for the search (a follow-up resolved, a typo fixed): logged and kept in the history. */
   let standalone: string | null = null
-  let rewrite: Spent = { promptTokens: 0, completionTokens: 0 }
+  let rewrite: Spent = NOTHING_SPENT
+  let intent: Intent | null = null
 
   let selected: RetrievedChunk[] = []
-  let chat: ChatResult | null = null
+  // Assigned inside answerFrom (a closure), so not narrowed to null here.
+  let answerSpent = null as Spent | null
   let model: string | null = null
   let tokens = 0
+  const timings: SearchTimings = {}
   // A model the client's plan no longer includes falls back to the platform default. Created when first needed.
   const aiConfig = chatModelAllowed(owner.limits, client.aiConfig.chatModel) ? client.aiConfig : { ...client.aiConfig, chatModel: undefined }
   let chatProvider: ChatProvider | null = null
   const chatFor = () => (chatProvider ??= chatProviderFor(aiConfig))
 
   const finish = async (result: Omit<SearchResult, 'conversation'>, status: 'answered' | 'no_answer' | 'error', errorCode?: string): Promise<SearchResult> => {
-    const spentAny = chat !== null || rewrite.promptTokens + rewrite.completionTokens > 0
+    const spentAny = answerSpent !== null || rewrite.promptTokens + rewrite.completionTokens > 0
+    const latencyMs = Date.now() - started
+    timings.totalMs = latencyMs
     await withProjectTx(ctx, (db) =>
       insertSearchLog(db, {
         requestId: o.requestId,
@@ -310,113 +390,217 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
         queryRedacted: redactQuery(query),
         answer: client.storeAnswers ? result.answer : null,
         retrieved: selected.map((c) => ({ chunkId: c.chunkId, similarity: c.similarity, rrf: c.rrf })),
-        grounded: status === 'error' ? null : result.grounded,
+        grounded: status === 'error' || result.smallTalk ? null : result.grounded,
         model,
-        promptTokens: spentAny ? (chat?.promptTokens ?? 0) + rewrite.promptTokens : null,
-        completionTokens: spentAny ? (chat?.completionTokens ?? 0) + rewrite.completionTokens : null,
-        latencyMs: Date.now() - started,
+        promptTokens: spentAny ? (answerSpent?.promptTokens ?? 0) + rewrite.promptTokens : null,
+        completionTokens: spentAny ? (answerSpent?.completionTokens ?? 0) + rewrite.completionTokens : null,
+        latencyMs,
         conversationId: convo.id,
         turn: convo.turn + 1,
         standaloneQueryRedacted: standalone ? redactQuery(standalone) : null,
+        intent: result.intent ?? null,
+        answerType: status === 'error' ? null : result.answerType,
       }),
     ).catch((err: unknown) => log.error('search log failed', { requestId: o.requestId, err }))
     // Failed searches don't count against the client's request quota; tokens already spent are still metered.
-    const countRequest = o.channel === 'api' && status !== 'error'
+    const countRequest = o.channel === 'api' && status !== 'error' && !result.smallTalk
     if (countRequest || tokens > 0) await meter(ctx, client, owner, tokens, countRequest)
-    // The conversation after this turn, sealed for the caller to send with its next question.
-    const next = status === 'error' ? convo : withTurn(convo, { q: query, a: result.answer, s: standalone ?? undefined })
+    // The conversation after this turn, sealed for the caller to send with its next question. Small talk isn't a
+    // turn: the next real question isn't read as a follow-up of "hi" (and needs no rewrite).
+    const next =
+      status === 'error' || result.smallTalk
+        ? convo
+        : withTurn(convo, { q: question, a: result.answer, s: standalone ?? undefined, p: [...new Set(result.citations.map((c) => c.pageId))] })
+    if (result.debug) result.debug.timings = { ...timings }
     return { ...result, conversation: { id: next.id, turn: next.turn, token: sealConversation(ctx.projectId, next) } }
   }
 
-  /** Answer-model tokens of this search: the answer's and a follow-up's rewrite. */
+  /** Answer-model tokens of this search: the answers' and the routing call's. */
   const usageWith = (answer: Spent | null): SearchUsage => ({
     inputTokens: (answer?.promptTokens ?? 0) + rewrite.promptTokens,
     outputTokens: (answer?.completionTokens ?? 0) + rewrite.completionTokens,
     estimated: false,
   })
   const attribution: UsageAttribution = { via: o.via ?? (o.channel === 'playground' ? 'playground' : 'secret'), credentialId: o.credentialId ?? null }
+  const chatReply = (kinds: SmallTalk[], replyIntent: Intent): Omit<SearchResult, 'conversation'> => ({
+    answer: smallTalkAnswer({ kinds, greeting: reading?.greeting ?? null }, profile, client.widgetConfig.welcomeMessage),
+    grounded: false,
+    smallTalk: true,
+    answerType: 'chat',
+    intent: replyIntent,
+    citations: [],
+    relatedQuestions: [],
+    usage: usageWith(answerSpent),
+  })
+  if (talk) return finish(chatReply(talk.kinds, talk.kinds.includes('identity') ? 'identity' : 'smalltalk'), 'answered')
   try {
-    // 3–5. Embed the query (for a follow-up, its standalone version), hybrid retrieval, dedupe, per-document cap, threshold.
+    // 3–5. Route the question while searching for it as asked; then search the router's standalone question and
+    // the parts it found, add every page a list or time question needs, fuse, dedupe and cap.
     o.onStage?.('retrieving')
-    let searchQuery = query
-    if (history.length) {
-      const rw = await rewriteFollowUp(ctx, chatFor, client.clientId, query, history, attribution, o.signal)
-      rewrite = { promptTokens: rw.promptTokens, completionTokens: rw.completionTokens }
-      tokens += rw.promptTokens + rw.completionTokens
-      if (rw.promptTokens + rw.completionTokens > 0) model = chatFor().model
-      searchQuery = rw.query
-      if (rw.rewritten) standalone = rw.query
-    }
-    const r = await retrieveForQuery(ctx, client, searchQuery, attribution)
-    selected = r.selected
-    tokens += r.queryTokens
-    const { threshold, topSimilarity, meetsThreshold } = r
-    const debugBase = { threshold, topSimilarity, standaloneQuery: history.length ? searchQuery : null }
+    const routing = Date.now()
+    const [classified, asked] = await Promise.all([
+      classifyQuestion(ctx, chatFor, client.clientId, question, history, profile, attribution, o.signal).finally(() => (timings.classifyMs = Date.now() - routing)),
+      embedAndSearch(ctx, client, question, attribution).finally(() => (timings.firstSearchMs = Date.now() - routing)),
+    ])
+    rewrite = classified.spent
+    tokens += rewrite.promptTokens + rewrite.completionTokens + asked.queryTokens
+    if (rewrite.promptTokens + rewrite.completionTokens > 0) model = chatFor().model
+    const cls = classified.cls
+    intent = cls.intent
+    if (cls.classified && cls.standaloneQuery.toLowerCase() !== question.toLowerCase()) standalone = cls.standaloneQuery
+    // Small talk the quick check missed ("kaise ho?"), or a question about the assistant itself: the same fixed reply.
+    if (cls.classified && (cls.intent === 'smalltalk' || cls.intent === 'identity')) return await finish(chatReply([cls.intent === 'identity' ? 'identity' : 'greeting'], cls.intent), 'answered')
 
-    // 6. Build the context (labelled c1…cN within the token budget).
-    const context = buildContext(selected)
+    const searching = Date.now()
+    // The rewrite gets a search of its own when it says something else: a follow-up resolved, typos fixed, a translation.
+    const rewritten = history.length > 0 || wordOverlap(cls.standaloneQuery, question) < 0.6
+    const queries = extraQueries([...(rewritten ? [cls.standaloneQuery] : []), ...cls.subQueries], question)
+    const more = await Promise.all(queries.map((q) => embedAndSearch(ctx, client, q, attribution)))
+    for (const m of more) tokens += m.queryTokens
+    const lists = [...more.map((m) => m.retrieved), asked.retrieved]
+    // Pages the answer must see: for a follow-up, the pages the previous answer cited ("the results of that?");
+    // for a list question, every page with the filter terms; for a time, the pages of that time.
+    const previousPages = history[history.length - 1]?.p ?? []
+    const { earlier, matching, ofPeriod } = await withProjectTx(ctx, async (db) => ({
+      earlier: previousPages.length ? await passagesOfPages(db, previousPages, cls.standaloneQuery) : [],
+      matching: cls.filterTerms.length ? await pagesMatchingAll(db, cls.filterTerms) : [],
+      ofPeriod: cls.period ? await pagesForPeriod(db, cls.period) : [],
+    }))
+    const mustSee = [...earlier, ...matching, ...ofPeriod]
+    let fused = fuseRankings(lists, mustSee)
+    const baseMode = selectionMode(client, cls.intent)
+    // A list question with pages that carry its terms gets those pages and only a few others: every other passage is
+    // a chance to list something the site doesn't tie to what was asked.
+    const mode = matching.length >= 3 ? { ...baseMode, topK: Math.min(baseMode.topK, matching.length + 3) } : baseMode
+    timings.searchMs = Date.now() - searching
+
+    /** Selection, parent expansion and context for one pass. */
+    const prepare = async (candidates: RetrievedChunk[], m: SelectionMode) => {
+      const chosen = selectChunks(candidates, { perDocument: m.perDocument, topK: m.topK })
+      const expanded = m.expand
+        ? await withProjectTx(ctx, (db) => expandToSections(db, chosen))
+        : chosen.map((c) => (m.maxChars ? { ...c, content: c.content.slice(0, m.maxChars) } : c))
+      return { chosen, context: buildContext(expanded, m.budgetTokens) }
+    }
+    const first = await prepare(fused, mode)
+    let context = first.context
+    selected = first.chosen
+    const { threshold, topSimilarity, meetsThreshold } = thresholdOf(client, selected)
+    const urlOf = (chunk: RetrievedChunk) => publicUrlOf(chunk.sourceUrl, chunk.canonicalUrl, profile.publicBaseUrl)
+    const greeted = (text: string) => (greetBack ? `${greetBack} ${text}` : text)
+    const debugBase = { threshold, topSimilarity, standaloneQuery: standalone, intent, classification: cls, queries: [question, ...queries] }
     const debugRetrieved = (): RetrievedForDebug[] =>
       context.sources.map((s) => ({
         id: s.label,
         chunkId: s.chunk.chunkId,
         documentId: s.chunk.documentId,
         title: s.chunk.title,
-        url: s.chunk.sourceUrl,
+        url: urlOf(s.chunk),
         similarity: s.chunk.similarity,
         keywordRank: s.chunk.keywordRank,
         rrf: s.chunk.rrf,
         snippet: s.chunk.content.slice(0, 300),
       }))
 
-    // Nothing relevant: answer "not enough information" without spending a generation call.
+    // Nothing relevant: answer "no answer" without spending a generation call.
     if (context.sources.length === 0 || !meetsThreshold) {
-      const result: Omit<SearchResult, 'conversation'> = { answer: NO_ANSWER, grounded: false, citations: [], usage: usageWith(null) }
+      const result: Omit<SearchResult, 'conversation'> = {
+        answer: greeted(noAnswerText(profile.brandName, false, profile.contactEmail)),
+        grounded: false,
+        answerType: 'not_found',
+        intent,
+        citations: [],
+        relatedQuestions: [],
+        usage: usageWith(null),
+      }
       if (o.includeDebug) result.debug = { retrieved: debugRetrieved(), model: null, promptTokens: 0, completionTokens: 0, ...debugBase }
       return await finish(result, 'no_answer')
     }
 
-    // 7. Generate, then validate citations and sanitise.
-    const chatProvider = chatFor()
-    model = chatProvider.model
-    const chatBudget = await reserveChatBudget(client.clientId)
-    if (!chatBudget.ok) throw unavailable(chatBudget.retryAfterSeconds)
+    // 7. Generate, then validate citations and sanitise. Once more with a broader search when nothing was found.
+    const chat = chatFor()
+    model = chat.model
     const maxAnswerTokens = client.aiConfig.maxAnswerTokens ?? 512
-    o.onStage?.('generating')
-    try {
-      chat = await chatProvider.generate({
-        system: systemPrompt({ siteName: client.name, maxAnswerWords: Math.round(maxAnswerTokens * 0.75), extraInstructions: client.aiConfig.extraInstructions, followUp: history.length > 0 }),
-        user: userPrompt(context.text, query, history),
-        temperature: client.aiConfig.temperature ?? 0.2,
-        maxOutputTokens: Math.max(1024, maxAnswerTokens * 4),
-        jsonSchema: ANSWER_JSON_SCHEMA,
-        signal: o.signal,
-      })
-    } catch (err) {
-      // A refused or truncated answer is still billed: record and meter it, so it can't be used to spend for free.
-      if (err instanceof ChatError && err.usage) {
-        const spent = err.usage
-        tokens += spent.promptTokens + spent.completionTokens
-        await withProjectTx(ctx, (db) =>
-          recordUsage(db, { kind: 'generate', provider: chatProvider.provider, model: chatProvider.model, requests: 1, inputTokens: spent.promptTokens, outputTokens: spent.completionTokens, ...attribution }),
-        )
+    const askedBefore = [question, ...history.map((t) => t.q)]
+    const answerFrom = async (sources: { sources: LabelledSource[]; text: string }, again = false): Promise<FinalAnswer> => {
+      // A second answer after a broader search is still the same search for the client's daily share.
+      const chatBudget = await reserveChatBudget(client.clientId, undefined, undefined, { clientShare: !again })
+      if (!chatBudget.ok) throw unavailable(chatBudget.retryAfterSeconds)
+      let res: ChatResult
+      try {
+        res = await chat.generate({
+          system: systemPrompt({
+            siteName: profile.brandName,
+            profile,
+            maxAnswerWords: Math.round(maxAnswerTokens * 0.75),
+            extraInstructions: client.aiConfig.extraInstructions,
+            followUp: history.length > 0,
+            language: answerLanguage(cls.language),
+          }),
+          user: userPrompt(sources.text, question, history),
+          temperature: client.aiConfig.temperature ?? 0, // 0: the same question gets the same answer
+          maxOutputTokens: Math.max(1024, maxAnswerTokens * 4),
+          jsonSchema: ANSWER_JSON_SCHEMA,
+          signal: o.signal,
+        })
+      } catch (err) {
+        // A refused or truncated answer is still billed: record and meter it, so it can't be used to spend for free.
+        if (err instanceof ChatError && err.usage) {
+          const spent = err.usage
+          answerSpent = addSpent(answerSpent ?? NOTHING_SPENT, spent)
+          tokens += spent.promptTokens + spent.completionTokens
+          await withProjectTx(ctx, (db) =>
+            recordUsage(db, { kind: 'generate', provider: chat.provider, model: chat.model, requests: 1, inputTokens: spent.promptTokens, outputTokens: spent.completionTokens, ...attribution }),
+          )
+        }
+        throw err
       }
-      throw err
+      answerSpent = addSpent(answerSpent ?? NOTHING_SPENT, { promptTokens: res.promptTokens, completionTokens: res.completionTokens })
+      tokens += res.promptTokens + res.completionTokens
+      await withProjectTx(ctx, (db) =>
+        recordUsage(db, { kind: 'generate', provider: chat.provider, model: chat.model, requests: 1, inputTokens: res.promptTokens, outputTokens: res.completionTokens, ...attribution }),
+      )
+      return finaliseAnswer(res.text, sources.sources, {
+        maxChars: maxAnswerTokens * 6,
+        meetsThreshold,
+        siteName: profile.brandName,
+        urlOf,
+        asked: askedBefore,
+        contactEmail: profile.contactEmail,
+        helpTopics: profile.helpTopics,
+      })
     }
-    tokens += chat.promptTokens + chat.completionTokens
-    await withProjectTx(ctx, (db) =>
-      recordUsage(db, {
-        kind: 'generate',
-        provider: chatProvider.provider,
-        model: chatProvider.model,
-        requests: 1,
-        inputTokens: chat!.promptTokens,
-        outputTokens: chat!.completionTokens,
-        ...attribution,
-      }),
-    )
-    const final = finaliseAnswer(chat.text, context.sources, { maxChars: maxAnswerTokens * 6, meetsThreshold })
-    const result: Omit<SearchResult, 'conversation'> = { ...final, usage: usageWith(chat) }
-    if (o.includeDebug) result.debug = { retrieved: debugRetrieved(), model, promptTokens: chat.promptTokens, completionTokens: chat.completionTokens, ...debugBase }
+    o.onStage?.('generating')
+    const generating = Date.now()
+    let final = await answerFrom(context)
+    timings.generateMs = Date.now() - generating
+    // Not found on the first pass: one broader search before saying so (never for off-topic or injection attempts).
+    if (!final.grounded && !final.offTopic && cls.broaderQuery && intent !== 'unsafe' && intent !== 'off_topic') {
+      const retrying = Date.now()
+      const broader = await embedAndSearch(ctx, client, cls.broaderQuery, attribution)
+      tokens += broader.queryTokens
+      fused = fuseRankings([broader.retrieved, ...lists], mustSee)
+      const again = await prepare(fused, { ...mode, topK: Math.max(mode.topK, 12), perDocument: Math.max(mode.perDocument, 3) })
+      if (again.context.sources.length) {
+        const second = await answerFrom(again.context, true)
+        if (second.grounded) {
+          final = second
+          selected = again.chosen
+          context = again.context
+        }
+      }
+      timings.retryMs = Date.now() - retrying
+    }
+    const result: Omit<SearchResult, 'conversation'> = {
+      answer: greeted(final.answer),
+      grounded: final.grounded,
+      answerType: answerTypeOf(final),
+      intent,
+      citations: final.citations,
+      relatedQuestions: final.relatedQuestions ?? [],
+      usage: usageWith(answerSpent),
+    }
+    if (o.includeDebug) result.debug = { retrieved: debugRetrieved(), model, promptTokens: answerSpent?.promptTokens ?? 0, completionTokens: answerSpent?.completionTokens ?? 0, ...debugBase }
     return await finish(result, final.grounded ? 'answered' : 'no_answer')
   } catch (err) {
     const apiErr =
@@ -428,7 +612,7 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
     if (!(err instanceof ApiError) && !(err instanceof ProviderUnavailableError) && !(err instanceof EmbeddingError)) {
       log.error('search failed', { requestId: o.requestId, projectId: ctx.projectId, err })
     }
-    await finish({ answer: '', grounded: false, citations: [], usage: usageWith(chat) }, 'error', apiErr.code)
+    await finish({ answer: '', grounded: false, answerType: 'not_found', intent, citations: [], relatedQuestions: [], usage: usageWith(answerSpent) }, 'error', apiErr.code)
     throw apiErr
   }
 }

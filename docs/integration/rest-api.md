@@ -27,14 +27,21 @@ curl -sS https://ai.example.com/api/v1/search \
   "requestId": "req_…",
   "answer": "Returns are free within 30 days [c1].",
   "insufficientContext": false,
+  "answerType": "answer",
   "sources": [{ "id": "c1", "pageId": "123", "title": "Returns", "url": "https://shop.example/returns", "snippet": "…", "similarity": 0.82 }],
+  "relatedQuestions": ["How do I start a return?", "Do you refund shipping costs?"],
   "usage": { "inputTokens": 1210, "outputTokens": 64, "estimated": false },
   "conversation": { "id": "5f0c…", "turn": 1, "token": "cv1.…" }
 }
 ```
 
+- **Answer type:** `chat` (greetings, thanks, "who are you": a fixed reply), `answer`, `partial` (answered in part, or a wrong assumption corrected: "I couldn't find an office in that city; the offices are…"), `not_found` and `off_topic`. Show a "no answer found" card only for `not_found`, and always show the answer text. `insufficientContext` is kept for older callers: true for `not_found` and `off_topic`.
+- **Related questions:** up to three questions the visitor might ask next, answerable from the same pages and not already asked; empty for small talk and when nothing was found.
+- **Source links:** when the crawled site is a copy of another (a staging site whose pages declare `www.example.com` as canonical), links point to the public site.
 - **Answer:** plain text. `[cN]` markers point at `sources`; render them as links only to `sources[].url`.
-- **No answer:** `insufficientContext: true` comes with a fixed "not enough information" answer and no sources.
+- **Sources:** one per page, numbered `c1`, `c2`… in the order the answer first cites them. Markers side by side are in ascending order, without repeats.
+- **No answer:** `insufficientContext: true` comes with a fixed reply naming the website as it is named in the dashboard ("I couldn't find an answer to that on the Acme website."). When the site has pages about the topic that don't answer the question (e.g. the careers page for a question about one job), up to three of them come as `sources` to try, and the reply adds "These pages may help." Otherwise `sources` is empty.
+- **Small talk:** a greeting, thanks or goodbye gets a short fixed reply (a greeting gets the website's welcome message) with no sources, `insufficientContext: false`, no AI tokens, and it isn't counted against the quota.
 - **Usage:** the answer model's tokens as the provider reported them. For a follow-up, this includes the question rewrite.
 - **Query:** at most 500 characters.
 
@@ -60,7 +67,7 @@ event: status   data: {"stage":"retrieving"}
 event: status   data: {"stage":"generating"}
 event: answer   data: {"delta":"Returns are free within "}      ← pieces of the already-checked answer
 event: sources  data: {"sources":[…]}
-event: done     data: {"requestId":"req_…","insufficientContext":false,"usage":{…},"conversation":{…}}
+event: done     data: {"requestId":"req_…","insufficientContext":false,"answerType":"answer","relatedQuestions":[…],"usage":{…},"conversation":{…}}
 event: error    data: {"error":{"code":"…","message":"…","requestId":"…"}}
 ```
 
@@ -82,7 +89,10 @@ curl -sS https://ai.example.com/api/v1/auth/token \
 
 ## GET /api/v1/config
 
-The widget's public settings: `{ website: { name }, widget: { … }, limits: { maxQueryChars }, streaming }`.
+The widget's public settings: `{ website: { name }, widget: { … }, assistant: { brandName, assistantName, helpTopics, contactUrl, contactEmail }, limits: { maxQueryChars }, streaming }`.
+
+- **`assistant`:** who the assistant speaks for, read from the site's own pages (its `og:site_name` or page-title suffix, its contact page and email, the kinds of pages it has) unless an administrator set them. Use it for a greeting before the first question.
+- **`widget.suggestedQuestions`:** the administrator's questions, or, when none are set, starter questions made from the kinds of pages the site has ("What services does Acme offer?").
 
 ## POST /api/v1/feedback
 

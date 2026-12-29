@@ -12,6 +12,7 @@ import {
   openUrlCount,
   saveRobots,
   setUrlPending,
+  sitemapUrlsNotIndexed,
   skipOpenUrls,
   transitionJob,
   requestDispatch,
@@ -19,7 +20,7 @@ import {
   type NewFrontierUrl,
 } from '../db/repositories/crawl'
 import { supersedeIfCmsOwned } from '../db/repositories/cms'
-import { findWebsiteDocument, markDocumentSeen, missUnseenWebsiteDocuments, recordMiss, upsertWebsiteDocument } from '../db/repositories/documents'
+import { findWebsiteDocument, knownWebsitePageUrls, markDocumentSeen, missUnseenWebsiteDocuments, recordMiss, upsertWebsiteDocument } from '../db/repositories/documents'
 import { withProjectTx, type ProjectDb } from '../db/tx'
 import { consumeRateLimit } from '../http/rateLimit'
 import { backoffSeconds, type JobPayloads, type JobQueue } from '../jobs/queue'
@@ -29,11 +30,12 @@ import { createSafeFetcher, FetchBlockedError, FetchFailedError, HTML_TYPES, SIT
 import type { Resolver } from '../net/websiteUrl'
 import { createProjectContext, type ProjectContext } from '../tenancy/context'
 import { VERIFICATION_PAUSE_ERROR } from '../verification/service'
-import type { ExtractedPage } from './extract'
+import { EXTRACTOR_VERSION, type ExtractedPage } from './extract'
+import { pageTypeOf } from './pageFacts'
 import { readFetchedPage, type Renderer } from './rendering'
 import { fetchRobots, parseRobots, robotsForOrigin, type RobotsRules } from './robots'
 import { MAX_SITEMAP_FILES, MAX_SITEMAP_URLS, parseSitemap } from './sitemap'
-import { inHostScope, isExcluded, looksLikeNonHtml, normalizeCrawlUrl, websiteScope, type HostScope } from './urls'
+import { inHostScope, isExcluded, looksLikeNonHtml, normalizeCrawlUrl, onSiteScheme, websiteScope, type HostScope } from './urls'
 
 /**
  * Crawl job handlers (section 6). Each task is small and resumable: `crawl.plan` reads robots.txt and sitemaps and
@@ -67,6 +69,12 @@ const PLAN_BUDGET_MS = 240_000
 const DEFAULT_MAX_ATTEMPTS = 3
 const DEFAULT_MISS_THRESHOLD = 3
 const MIN_TEXT_CHARS = 50
+/**
+ * How long a sitemap's lastmod alone may vouch for a page: a page fetched longer ago is asked for again (a
+ * conditional request, so an unchanged page costs a 304). Sitemaps often keep an old lastmod while the page changes
+ * (a CMS that dates the record, not the rendered page); without this such a page was never read again.
+ */
+const SITEMAP_TRUST_MS = 7 * 24 * 3_600_000
 
 const systemContext = (projectId: string, job: string): ProjectContext =>
   createProjectContext({ projectId, actor: { type: 'system', job }, scopes: [], meta: { requestId: `job_${job}`, ip: null } })
@@ -125,6 +133,18 @@ async function stopForWebsite(db: ProjectDb, job: CrawlJob, website: Website | n
     const error = canIndex(website) ? VERIFICATION_PAUSE_ERROR : 'Website or client inactive'
     await transitionJob(db, job.projectId, job.id, ['queued', 'running'], 'paused', { error })
   }
+}
+
+/**
+ * A page the website's own sitemap lists under another host is tried at the same path on the website itself. A
+ * staging copy often publishes the production site's sitemap (every entry on www.example.com while the site is
+ * staging.example.com); without this none of its entries would be crawled. Only the path is taken: the request stays
+ * on the verified website, and a path it doesn't have simply answers 404.
+ */
+function onOwnHost(url: string | null, scope: HostScope, origin: string): string | null {
+  if (!url || inHostScope(new URL(url).hostname, scope)) return url
+  const u = new URL(url)
+  return normalizeCrawlUrl(`${u.pathname}${u.search}`, origin)
 }
 
 // --- crawl.plan ----------------------------------------------------------------------------------------------------
@@ -187,12 +207,43 @@ export async function handleCrawlPlan(data: JobPayloads['crawl.plan'], deps: Cra
           if (n) queueSm.push(n)
         }
         for (const entry of parsed.urls) {
-          const n = normalizeCrawlUrl(entry.loc, sm)
+          const n = onOwnHost(normalizeCrawlUrl(entry.loc, sm), scope, seed.origin)
           if (!n || !inHostScope(new URL(n).hostname, scope) || looksLikeNonHtml(n) || !rules.isAllowed(n) || isExcluded(n, client.indexingConfig.excludePatterns)) continue
           seeds.push({ url: n, depth: 0, discoveredFrom: 'sitemap', sitemapLastmod: entry.lastmod })
         }
       } catch (err) {
         log.info('sitemap skipped', { projectId: job.projectId, crawlJobId: job.id, reason: (err as Error).message })
+      }
+    }
+
+    // The website's own start pages (crawl rules): sections no plain link or sitemap leads to.
+    {
+      const queued = new Set(seeds.map((s) => s.url))
+      for (const raw of client.indexingConfig.startUrls ?? []) {
+        const n = normalizeCrawlUrl(raw)
+        if (!n || !inHostScope(new URL(n).hostname, scope)) continue
+        const url = onSiteScheme(n, client.websiteUrl, scope)
+        if (queued.has(url) || !rules.isAllowed(url) || isExcluded(url, client.indexingConfig.excludePatterns)) continue
+        queued.add(url)
+        seeds.push({ url, depth: 0, discoveredFrom: 'seed' })
+      }
+    }
+
+    // An incremental crawl also starts from every page it already knows. An unchanged page answers 304 without a
+    // body, so its links can't be followed this time; its links were followed when it was last read, and the pages
+    // they lead to are among these. Without them, those pages would go unseen and be taken for removed. Each costs a
+    // conditional request, and an unchanged one is neither stored again nor re-indexed.
+    if (job.kind === 'incremental' || job.kind === 'scheduled') {
+      const known = await withProjectTx(ctx, (db) => knownWebsitePageUrls(db))
+      // Already seeded ones are left out: the page cap counts every address offered.
+      const queued = new Set(seeds.map((s) => s.url))
+      for (const knownUrl of known) {
+        if (!inHostScope(new URL(knownUrl).hostname, scope)) continue
+        // A page stored once under the other scheme is asked for under the site's own; the old copy goes unseen.
+        const url = onSiteScheme(knownUrl, client.websiteUrl, scope)
+        if (queued.has(url) || !rules.isAllowed(url) || isExcluded(url, client.indexingConfig.excludePatterns)) continue
+        queued.add(url)
+        seeds.push({ url, depth: 0, discoveredFrom: 'seed' })
       }
     }
 
@@ -234,7 +285,19 @@ export async function storePage(
     title: p.page.title,
     language: p.page.language,
     body: p.page.text,
-    metadata: { ...p.page.meta, fetchedUrl: p.res.url },
+    metadata: {
+      ...p.page.meta,
+      publishedAt: p.page.meta.publishedAt ?? p.page.structured.datePublished,
+      modifiedAt: p.page.meta.modifiedAt ?? p.page.structured.dateModified,
+      fetchedUrl: p.res.url,
+      // The page's own canonical address, kept even when it is on another host: source links use it when it is on
+      // the website's public origin (domain/siteProfile.ts publicUrlOf).
+      canonicalUrl: p.page.canonical,
+      pageType: pageTypeOf(p.key, p.page.meta.ogType, p.page.structured.types),
+      structuredTypes: p.page.structured.types,
+      facets: p.page.facets,
+      extractor: EXTRACTOR_VERSION,
+    },
     contentHash: sha256(`${p.page.title ?? ''}\n${p.page.text}`),
     etag: p.res.etag,
     lastModified: p.res.lastModified,
@@ -314,9 +377,18 @@ export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: Cra
     }
     if (!rules.isAllowed(url.url)) return { kind: 'finish', status: 'blocked', error: 'disallowed by robots.txt', depth: url.depth }
 
-    // 4. Incremental: sitemap says unchanged since our last fetch → no request at all.
+    // 4. Incremental: a recently fetched page the sitemap says is unchanged since → no request at all. A page read
+    // by an older extractor is always fetched in full, so its text is read again.
     const incremental = job.kind === 'incremental' || job.kind === 'scheduled'
-    if (incremental && doc && url.sitemapLastmod && doc.lastFetchedAt && url.sitemapLastmod <= doc.lastFetchedAt && doc.status !== 'tombstoned') {
+    const currentText = doc !== null && doc.status !== 'tombstoned' && doc.extractorVersion === EXTRACTOR_VERSION
+    if (
+      incremental &&
+      currentText &&
+      url.sitemapLastmod &&
+      doc.lastFetchedAt &&
+      url.sitemapLastmod <= doc.lastFetchedAt &&
+      Date.now() - doc.lastFetchedAt.getTime() < SITEMAP_TRUST_MS
+    ) {
       return { kind: 'finish', status: 'unchanged', documentId: doc.id, error: undefined, depth: url.depth }
     }
 
@@ -325,7 +397,7 @@ export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: Cra
     try {
       const res = await fetcher.fetch(url.url, {
         accept: HTML_TYPES,
-        conditional: incremental && doc && doc.status !== 'tombstoned' ? { etag: doc.etag, lastModified: doc.lastModified } : {},
+        conditional: incremental && currentText ? { etag: doc.etag, lastModified: doc.lastModified } : {},
       })
       if (res.status === 304) return { kind: 'finish', status: 'unchanged', httpStatus: 304, documentId: doc?.id ?? null, depth: url.depth }
       if (res.status === 404 || res.status === 410) return { kind: 'finish', status: 'gone', httpStatus: res.status, documentId: doc?.id ?? null, depth: url.depth }
@@ -334,6 +406,8 @@ export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: Cra
       const { page, rendered, note } = await readFetchedPage(res, { website: client, rules, userAgent, deps })
       const links = page.nofollow ? [] : page.links
       if (page.noindex) return { kind: 'finish', status: 'skipped', httpStatus: res.status, finalUrl: res.url, documentId: doc?.id ?? null, error: 'noindex', links, depth: url.depth, rendered }
+      // A CMS test entry is left out like a noindex page (and leaves the index if it was in it); its links still count.
+      if (page.placeholder) return { kind: 'finish', status: 'skipped', httpStatus: res.status, finalUrl: res.url, documentId: doc?.id ?? null, error: 'placeholder page', links, depth: url.depth, rendered }
       if (page.text.length < MIN_TEXT_CHARS) {
         return { kind: 'finish', status: 'skipped', httpStatus: res.status, finalUrl: res.url, error: note ? `no readable content; ${note}` : 'no readable content', links, depth: url.depth, rendered }
       }
@@ -341,7 +415,7 @@ export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: Cra
       // The document key: an in-scope canonical URL, else the URL we ended up at.
       const scope = scopeOf(client)
       const finalUrl = normalizeCrawlUrl(res.url) ?? url.url
-      const key = page.canonical && inHostScope(new URL(page.canonical).hostname, scope) ? page.canonical : finalUrl
+      const key = onSiteScheme(page.canonical && inHostScope(new URL(page.canonical).hostname, scope) ? page.canonical : finalUrl, client.websiteUrl, scope)
       if (isExcluded(key, client.indexingConfig.excludePatterns)) return { kind: 'finish', status: 'skipped', httpStatus: res.status, finalUrl: res.url, error: 'excluded by rule', depth: url.depth }
 
       const documentId = await withProjectTx(ctx, (db) => storePage(db, { key, page, res, crawlJobId: job.id }))
@@ -380,8 +454,10 @@ export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: Cra
       return locked.state === 'running' ? [{ id: url.id, attempts: outcome.attempts, delaySeconds: outcome.delaySeconds }] : []
     }
 
-    if (outcome.status === 'gone' && outcome.documentId) await recordMiss(db, outcome.documentId, missThreshold, job.id)
-    if (outcome.status === 'skipped' && outcome.error === 'noindex' && outcome.documentId) await recordMiss(db, outcome.documentId, missThreshold, job.id)
+    // A page leaving the index (gone, noindex, a CMS test entry) is missed, and deleted at the threshold: the URL's row
+    // then keeps no link to it.
+    const leaving = outcome.status === 'gone' || (outcome.status === 'skipped' && (outcome.error === 'noindex' || outcome.error === 'placeholder page'))
+    if (leaving && outcome.documentId) await recordMiss(db, outcome.documentId, missThreshold, job.id)
     if (outcome.status === 'unchanged' && outcome.documentId) await markDocumentSeen(db, outcome.documentId, job.id, { fetched: outcome.httpStatus === 304 })
     // A transient failure is not evidence the page is gone: keep it as seen.
     if (outcome.status === 'failed' && outcome.documentId) await markDocumentSeen(db, outcome.documentId, job.id, { fetched: false })
@@ -390,7 +466,7 @@ export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: Cra
       status: outcome.status,
       httpStatus: outcome.httpStatus,
       finalUrl: outcome.finalUrl,
-      documentId: outcome.status === 'gone' ? null : (outcome.documentId ?? null),
+      documentId: leaving ? null : (outcome.documentId ?? null),
       error: outcome.error,
       rendered: outcome.rendered,
     })
@@ -400,7 +476,9 @@ export async function handleCrawlPage(data: JobPayloads['crawl.page'], deps: Cra
       const rules = robotsFor(locked, userAgent)
       const scope = scopeOf(client)
       const candidates = outcome.links
-        .filter((l) => inHostScope(new URL(l).hostname, scope) && !looksLikeNonHtml(l) && rules.isAllowed(l) && !isExcluded(l, client.indexingConfig.excludePatterns))
+        .filter((l) => inHostScope(new URL(l).hostname, scope))
+        .map((l) => onSiteScheme(l, client.websiteUrl, scope))
+        .filter((l) => !looksLikeNonHtml(l) && rules.isAllowed(l) && !isExcluded(l, client.indexingConfig.excludePatterns))
         .map((l) => ({ url: l, depth: outcome.depth + 1, discoveredFrom: 'link' as const }))
       added = (await addToFrontier(db, locked, candidates)).added
     }
@@ -419,4 +497,7 @@ async function completeJob(db: ProjectDb, job: CrawlJob, missThreshold: number):
     const { tombstoned, deleted } = await missUnseenWebsiteDocuments(db, job.id, missThreshold)
     if (tombstoned || deleted) log.info('crawl removed pages', { projectId: job.projectId, crawlJobId: job.id, tombstoned, deleted })
   }
+  // Pages the site says it has (its sitemap) but search can't answer from: a missing page or a broken sitemap entry.
+  const missing = await sitemapUrlsNotIndexed(db, job.id)
+  if (missing.count) log.warn('sitemap pages not indexed', { projectId: job.projectId, crawlJobId: job.id, count: missing.count, examples: missing.examples })
 }

@@ -54,13 +54,17 @@ export type SearchLog = {
   turn?: number | null
   /** A follow-up's question as rewritten for the search, redacted like the question. */
   standaloneQueryRedacted?: string | null
+  /** What the router read the message as, and the kind of reply (retrieval/intent.ts, retrieval/answer.ts). */
+  intent?: string | null
+  answerType?: string | null
 }
 
 export async function insertSearchLog(db: ProjectDb, l: SearchLog): Promise<void> {
   await db.query(
     `INSERT INTO rag_search_logs (project_id, request_id, credential_id, channel, status, error_code, query_redacted, answer, retrieved,
-                                  grounded, model, prompt_tokens, completion_tokens, latency_ms, conversation_id, turn, standalone_query_redacted)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+                                  grounded, model, prompt_tokens, completion_tokens, latency_ms, conversation_id, turn, standalone_query_redacted,
+                                  intent, answer_type)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
     [
       db.ctx.projectId,
       l.requestId,
@@ -79,6 +83,8 @@ export async function insertSearchLog(db: ProjectDb, l: SearchLog): Promise<void
       l.conversationId ?? null,
       l.turn ?? null,
       l.standaloneQueryRedacted ?? null,
+      l.intent ?? null,
+      l.answerType ?? null,
     ],
   )
 }

@@ -2,6 +2,7 @@ import { Readability } from '@mozilla/readability'
 import { parseHTML } from 'linkedom'
 
 import { escapeInline, link, linkTarget, MAX_TABLE_ROWS, renderBlocks, type Block, type ListItem } from '../markdown/render'
+import { isPlaceholderTitle, missingFacetLines, pageDataOf, readFacets, readStructuredData, restoreCounters, revealCloudflareEmails, type Facet, type StructuredData } from './pageFacts'
 import { normalizeCrawlUrl } from './urls'
 
 /**
@@ -31,12 +32,28 @@ export type ExtractedPage = {
     ogType: string | null
     ogImage: string | null
   }
+  /** Label/value panels of the main content ("Industry: FMCG"), see pageFacts.ts. */
+  facets: Facet[]
+  /** Types and dates from the page's JSON-LD; metadata only, never text. */
+  structured: StructuredData
+  /** A CMS test entry ("Dummyyy", "test-article"): never indexed, like noindex. */
+  placeholder: boolean
 }
+
+/**
+ * Bumped whenever extraction changes what text a page gives. A stored page read by an older version is fetched again
+ * in full on the next crawl (no conditional request, no sitemap shortcut), so an improvement reaches every page
+ * without a manual full crawl.
+ */
+export const EXTRACTOR_VERSION = 4
 
 export const MAX_BODY_CHARS = 1_000_000
 const MAX_LINKS = 2_000
 
-const REMOVE_TAGS = 'script, style, noscript, template, iframe, frame, frameset, object, embed, applet, svg, canvas, math, form, button, input, select, textarea, dialog, link, meta, base'
+const REMOVE_TAGS = 'script, style, noscript, template, iframe, frame, frameset, object, embed, applet, svg, canvas, math, form, input, select, textarea, dialog, link, meta, base'
+/** What makes a <button> a content card rather than a control (see keepContentButtons). */
+const BUTTON_CONTENT = 'p, h1, h2, h3, h4, h5, h6, ul, ol, table, blockquote'
+const BUTTON_CONTENT_CHARS = 60
 const REMOVE_HIDDEN = '[hidden], [aria-hidden="true"], [inert]'
 const CONSENT_RE = /(^|[\s_-])(cookie|cookies|consent|gdpr|ccpa)([\s_-]|$)/i
 const HIDDEN_STYLE_RE =
@@ -73,12 +90,48 @@ function removeComments(node: DomNode): void {
   }
 }
 
+type MovableNode = DomNode & { firstChild: MovableNode | null; insertBefore: (n: MovableNode, ref: MovableNode | null) => void }
+
+/**
+ * A <button> is usually a control ("Menu", "Close", "Submit"), which is removed. But a whole card can be a button,
+ * e.g. a team member's photo, name and role that open their bio. A button holding paragraphs, headings, lists or a
+ * sentence of text is replaced by its content, which visitors see like any other text.
+ */
+function keepContentButtons(root: DomElement): void {
+  for (const button of Array.from(root.querySelectorAll('button'))) {
+    const text = (button.textContent ?? '').replace(/\s+/g, ' ').trim()
+    const content = button.querySelectorAll(BUTTON_CONTENT).length > 0 || text.length >= BUTTON_CONTENT_CHARS
+    const parent = button.parentNode as MovableNode | null
+    if (content && parent) {
+      const self = button as unknown as MovableNode
+      while (self.firstChild) parent.insertBefore(self.firstChild, self)
+    }
+    button.remove()
+  }
+}
+
+const OPACITY_ZERO_RE = /opacity\s*:\s*0*(\.0+)?\s*(!important)?\s*(;|$)/gi
+const MOTION_RE = /(?:^|;)\s*(?:transform|transition|animation|will-change)\s*:\s*(?!none\b)/i
+
+/**
+ * Whether an inline style hides its text. Scroll-in animations are the exception: Framer Motion and similar libraries
+ * render an element's first frame, `opacity:0; transform:translateY(40px)`, and fade it in when it scrolls into view.
+ * Visitors see that text, often most of the page. So opacity 0 with a movement or transition doesn't count as hidden;
+ * any other way of hiding still does (display, visibility, size, clipping, off-screen, transparent text).
+ */
+export function hidesText(style: string): boolean {
+  if (!HIDDEN_STYLE_RE.test(style)) return false
+  if (!MOTION_RE.test(style)) return true
+  return HIDDEN_STYLE_RE.test(style.replace(OPACITY_ZERO_RE, ''))
+}
+
 function stripHidden(root: DomElement): void {
   removeComments(root)
   for (const el of Array.from(root.querySelectorAll(REMOVE_TAGS))) el.remove()
+  keepContentButtons(root)
   for (const el of Array.from(root.querySelectorAll(REMOVE_HIDDEN))) el.remove()
   for (const el of Array.from(root.querySelectorAll('[style]'))) {
-    if (HIDDEN_STYLE_RE.test(el.getAttribute('style') ?? '')) el.remove()
+    if (hidesText(el.getAttribute('style') ?? '')) el.remove()
   }
   for (const el of Array.from(root.querySelectorAll('[id], [class]'))) {
     if (CONSENT_RE.test(`${el.getAttribute('id') ?? ''} ${el.getAttribute('class') ?? ''}`)) el.remove()
@@ -137,6 +190,12 @@ function listItems(list: DomElement, base: string | null, depth: number, out: Li
   }
 }
 
+/** Prose rather than a title: two sentences, or one long sentence ending in a full stop. */
+const isSentence = (t: string) => {
+  const words = t.split(/\s+/).length
+  return (/[.!?]["')\]’”]?$/.test(t) && words >= 12) || /[.!?]\s+\p{Lu}/u.test(t) || words >= 30
+}
+
 /** Walks rendered-order DOM into Markdown blocks (see markdown/render.ts for the format). */
 function toBlocks(root: DomNode, base: string | null): Block[] {
   const blocks: Block[] = []
@@ -157,7 +216,9 @@ function toBlocks(root: DomNode, base: string | null): Block[] {
     if (/^h[1-6]$/.test(tag)) {
       flush()
       const t = plainText(el)
-      if (t) blocks.push({ kind: 'heading', level: Number(tag[1]), text: escapeInline(t) })
+      // A sentence set in heading type (a site-wide blurb in an <h5>) is text, not a section title: kept as a
+      // paragraph so it is indexed like one.
+      if (t) blocks.push(isSentence(t) ? { kind: 'para', text: escapeInline(t) } : { kind: 'heading', level: Number(tag[1]), text: escapeInline(t) })
       return
     }
     if (tag === 'ul' || tag === 'ol') {
@@ -203,7 +264,55 @@ function toBlocks(root: DomNode, base: string | null): Block[] {
   }
   walk(root)
   flush()
-  return blocks
+  return dropRepeats(blocks)
+}
+
+const MAX_REPEAT_RUN = 8
+
+/** A text that is one phrase written several times over ("Join us Join us Join us"), as that phrase once. */
+function oncePhrase(t: string): string {
+  if (t.length > 2_000) return t
+  const m = /^([\s\S]{8,}?)(?:\s*\1)+$/.exec(t)
+  return m ? m[1]!.trim() : t
+}
+
+/**
+ * Marquees and carousels repeat their content so it can scroll without a gap: the same phrase several times in one
+ * paragraph, a list whose items come round twice, or the same run of blocks again right after itself. Visitors see
+ * one copy; so does the index. Only immediate repeats go: the same line elsewhere on the page (an email under each
+ * office) stays.
+ */
+function dropRepeats(blocks: Block[]): Block[] {
+  const tidied = blocks.map((b): Block => {
+    if (b.kind === 'para') return { ...b, text: oncePhrase(b.text) }
+    if (b.kind === 'list') {
+      const n = b.items.length
+      for (let copies = n; copies >= 2; copies--) {
+        if (n % copies !== 0) continue
+        const period = n / copies
+        if (b.items.every((item, i) => item.text === b.items[i % period]!.text && item.depth === b.items[i % period]!.depth)) return { ...b, items: b.items.slice(0, period) }
+      }
+    }
+    return b
+  })
+  const key = tidied.map((b) => JSON.stringify(b))
+  const out: Block[] = []
+  const outKeys: string[] = []
+  for (let i = 0; i < tidied.length; ) {
+    let skip = 0
+    for (let p = 1; p <= MAX_REPEAT_RUN && !skip; p++) {
+      if (outKeys.length < p || i + p > tidied.length) continue
+      if (key.slice(i, i + p).every((k, j) => k === outKeys[outKeys.length - p + j])) skip = p
+    }
+    if (skip) {
+      i += skip
+      continue
+    }
+    out.push(tidied[i]!)
+    outKeys.push(key[i]!)
+    i++
+  }
+  return out
 }
 
 /** An HTML fragment (e.g. a CMS field holding HTML) → Markdown, with the same hidden-content stripping. */
@@ -266,6 +375,29 @@ function revealStreamedSegments(doc: StreamDoc): void {
   }
 }
 
+/**
+ * Page addresses in a page's own data: JSON and framework payloads in inline scripts (`"href":"/team"`, the Next.js
+ * flight data's `\"href\":\"/team\"`, `"url":"https://…"`). Menus that are only built in the browser (a dropdown
+ * opened on hover) keep their links there, so without this a page linked only from such a menu is never found.
+ * Only values of link-like keys count, and only paths or http(s) URLs; framework internals are left out. The crawler
+ * then applies the same host scope, file-type, robots.txt and exclusion checks as for any link.
+ */
+const DATA_LINK_RE = /\\*"(?:href|url|link|path|pathname|permalink|to)\\*"\s*:\s*\\*"((?:\/|https?:\/\/)[^"\\\s<>]{0,2000})\\*"/gi
+const INTERNAL_PATH_RE = /^\/(?:_next|_nuxt|__nextjs|api|static|assets|cdn-cgi|wp-json|wp-admin|wp-includes|graphql)(?:\/|$)/i
+
+function dataLinks(doc: { querySelectorAll: (s: string) => ArrayLike<DomElement> }, base: string): string[] {
+  const out: string[] = []
+  for (const script of Array.from(doc.querySelectorAll('script:not([src])'))) {
+    // JSON escapes "/" as "\/"; undo it so absolute URLs read as URLs.
+    const text = (script.textContent ?? '').replace(/\\\//g, '/')
+    for (const [, raw] of text.matchAll(DATA_LINK_RE)) {
+      const n = normalizeCrawlUrl(raw!, base)
+      if (n && !INTERNAL_PATH_RE.test(new URL(n).pathname)) out.push(n)
+    }
+  }
+  return out
+}
+
 function robotsDirectives(values: (string | null)[]): { noindex: boolean; nofollow: boolean } {
   const all = values.filter(Boolean).join(',').toLowerCase()
   return { noindex: /\b(noindex|none)\b/.test(all), nofollow: /\b(nofollow|none)\b/.test(all) }
@@ -301,20 +433,34 @@ export function extractPage(html: string, pageUrl: string, opts: { xRobotsTag?: 
   const canonicalHref = doc.querySelector('link[rel~="canonical"][href]')?.getAttribute('href')
   const canonical = canonicalHref ? normalizeCrawlUrl(canonicalHref, base) : null
   const language = doc.documentElement?.getAttribute('lang')?.trim().slice(0, 35) || null
+  // Before scripts go (stripHidden), and before links are read (a decoded address becomes a mailto: link).
+  const structured = readStructuredData(doc as unknown as Parameters<typeof readStructuredData>[0])
+  if (doc.documentElement) {
+    revealCloudflareEmails(doc.documentElement as unknown as Parameters<typeof revealCloudflareEmails>[0])
+    // Counters read their real numbers from the page's own data, which goes with the scripts.
+    restoreCounters(doc.documentElement as unknown as Parameters<typeof restoreCounters>[0], pageDataOf(doc as unknown as Parameters<typeof pageDataOf>[0]))
+  }
 
-  // Links are collected before hidden content is stripped (navigation is useful for discovery, not for answers).
+  // Links are collected before hidden content is stripped (navigation is useful for discovery, not for answers):
+  // <a href> links first, then addresses in the page's own data, e.g. menus built in the browser.
   const links: string[] = []
   if (!nofollow) {
     const seen = new Set<string>()
-    for (const a of Array.from(doc.querySelectorAll('a[href]'))) {
-      if (/\bnofollow\b/i.test(a.getAttribute('rel') ?? '')) continue
-      const n = normalizeCrawlUrl(a.getAttribute('href') ?? '', base)
-      if (n && !seen.has(n)) {
+    const add = (n: string | null) => {
+      // Cloudflare's own endpoints (/cdn-cgi/…, e.g. its email-protection page) are never pages of the site.
+      if (n && !seen.has(n) && links.length < MAX_LINKS && !new URL(n).pathname.startsWith('/cdn-cgi/')) {
         seen.add(n)
         links.push(n)
-        if (links.length >= MAX_LINKS) break
       }
     }
+    for (const a of Array.from(doc.querySelectorAll('a[href]'))) {
+      if (/\bnofollow\b/i.test(a.getAttribute('rel') ?? '')) continue
+      const href = a.getAttribute('href') ?? ''
+      // A phone number linked without "tel:" ("+912222664160") would resolve as a path on the site.
+      if (/^\+?[\d\s().-]{7,}$/.test(href.trim())) continue
+      add(normalizeCrawlUrl(href, base))
+    }
+    for (const n of dataLinks(doc, base)) add(n)
   }
 
   const meta = {
@@ -335,6 +481,22 @@ export function extractPage(html: string, pageUrl: string, opts: { xRobotsTag?: 
   revealStreamedSegments(doc as unknown as StreamDoc)
   if (doc.documentElement) stripHidden(doc.documentElement)
 
+  // The page's main content without site chrome: <main> when it has one, else the body. Built from a copy first,
+  // because Readability changes the document it reads. Inside <main>, a <header> or <footer> belongs to the content
+  // (an article's title and intro, often its only text), so only menus and side panels are removed there; the
+  // site's own header and footer sit outside <main>.
+  const chrome = 'nav, aside, [role="navigation"], [role="banner"], [role="contentinfo"]'
+  const main = doc.querySelector('main, [role="main"]')
+  let mainText = ''
+  let facets: Facet[] = []
+  const root = main ?? doc.body
+  if (root) {
+    const copy = (root as unknown as { cloneNode: (deep: boolean) => DomElement }).cloneNode(true)
+    for (const el of Array.from(copy.querySelectorAll(main ? chrome : `${chrome}, header, footer`))) el.remove()
+    facets = readFacets(copy as unknown as Parameters<typeof readFacets>[0])
+    mainText = renderBlocks(toBlocks(copy, base), MAX_BODY_CHARS)
+  }
+
   let text = ''
   try {
     const article = new Readability(document as unknown as Document, { charThreshold: 200 }).parse()
@@ -345,12 +507,14 @@ export function extractPage(html: string, pageUrl: string, opts: { xRobotsTag?: 
       text = renderBlocks(toBlocks(body, base), MAX_BODY_CHARS)
     }
   } catch {
-    // Fall through to the whole-body fallback.
+    // Fall through to the main-content fallback.
   }
-  if (!text && doc.body) {
-    for (const el of Array.from(doc.body.querySelectorAll('nav, header, footer, aside, [role="navigation"], [role="banner"], [role="contentinfo"]'))) el.remove()
-    text = renderBlocks(toBlocks(doc.body, base), MAX_BODY_CHARS)
-  }
+  // Readability picks one article block. On a page of equal sections (offices, team, services) it can keep one and
+  // drop the rest; when it kept less than half of the main content, the whole main content is used instead.
+  if (!text || text.length < mainText.length * 0.5) text = mainText
+  // Readability keeps the article and drops side panels; a case study's "Industry: FMCG" is often only there.
+  const missing = missingFacetLines(facets, text)
+  if (text && missing.length) text = `${missing.map(escapeInline).join('\n')}\n\n${text}`
 
-  return { title: title?.slice(0, 1000) ?? null, language, canonical, noindex, nofollow, text, links, meta }
+  return { title: title?.slice(0, 1000) ?? null, language, canonical, noindex, nofollow, text, links, meta, facets, structured, placeholder: isPlaceholderTitle(title) }
 }
