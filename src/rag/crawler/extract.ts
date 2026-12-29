@@ -2,7 +2,7 @@ import { Readability } from '@mozilla/readability'
 import { parseHTML } from 'linkedom'
 
 import { escapeInline, link, linkTarget, MAX_TABLE_ROWS, renderBlocks, type Block, type ListItem } from '../markdown/render'
-import { isPlaceholderTitle, missingFacetLines, pageDataOf, readFacets, readStructuredData, restoreCounters, revealCloudflareEmails, type Facet, type StructuredData } from './pageFacts'
+import { isPlaceholderSlug, isPlaceholderTitle, missingFacetLines, pageDataOf, readFacets, readStructuredData, readVisibleDate, restoreCounters, revealCloudflareEmails, type Facet, type StructuredData } from './pageFacts'
 import { normalizeCrawlUrl } from './urls'
 
 /**
@@ -36,6 +36,8 @@ export type ExtractedPage = {
   facets: Facet[]
   /** Types and dates from the page's JSON-LD; metadata only, never text. */
   structured: StructuredData
+  /** The date an article shows under its title ("18th Dec, 2026"), as YYYY-MM-DD; null when it shows none or several. */
+  visibleDate: string | null
   /** A CMS test entry ("Dummyyy", "test-article"): never indexed, like noindex. */
   placeholder: boolean
 }
@@ -45,7 +47,7 @@ export type ExtractedPage = {
  * in full on the next crawl (no conditional request, no sitemap shortcut), so an improvement reaches every page
  * without a manual full crawl.
  */
-export const EXTRACTOR_VERSION = 4
+export const EXTRACTOR_VERSION = 5
 
 export const MAX_BODY_CHARS = 1_000_000
 const MAX_LINKS = 2_000
@@ -138,6 +140,50 @@ function stripHidden(root: DomElement): void {
   }
 }
 
+/** Layout that puts space around an element without any space in the HTML: utility classes and inline styles. */
+const APART_CLASS_RE = /(?:^|\s)(?:[a-z0-9-]+:)*(?:inline-block|inline-flex|block|absolute|m[xlrse]?-(?!0(?:\s|$))[^\s]+)(?=\s|$)/
+const APART_STYLE_RE = /(?:^|;)\s*(?:margin(?:-(?:left|right|inline)[a-z-]*)?\s*:\s*(?!0(?:px)?\s*(?:;|$))|display\s*:\s*(?:inline-)?(?:block|flex|grid)|position\s*:\s*absolute)/i
+const LAYERED_RE = /(?:^|\s)(?:[a-z0-9-]+:)*absolute(?=\s|$)/
+const LAYERED_STYLE_RE = /(?:^|;)\s*position\s*:\s*absolute/i
+const ROW_CLASS_RE = /(?:^|\s)(?:[a-z0-9-]+:)*(?:inline-flex|flex|inline-grid|grid)(?=\s|$)/
+const ROW_STYLE_RE = /(?:^|;)\s*display\s*:\s*(?:inline-)?(?:flex|grid)/i
+const classOf = (el: DomElement) => el.getAttribute('class') ?? ''
+const styleOf = (el: DomElement) => el.getAttribute('style') ?? ''
+const standsApart = (el: DomElement) => APART_CLASS_RE.test(classOf(el)) || APART_STYLE_RE.test(styleOf(el))
+
+/**
+ * Text that visitors see apart, but whose HTML has no space between: words animated in one by one (each in its own
+ * <span> with a margin), or a card's label, source and date side by side in a flex row. Read as they are, they run
+ * together ("acultureofinnovation", "Business18th Dec"). A space goes between two neighbouring inline elements when
+ * their layout keeps them apart; plain inline markup (`<b>Hel</b>lo`) and letters animated one by one stay joined.
+ *
+ * The same animations often stack a faint copy of each word behind it; visitors see one word, so the copy goes.
+ */
+function spaceApart(root: DomElement, doc: { createTextNode: (s: string) => unknown }): void {
+  for (const parent of [root, ...Array.from(root.querySelectorAll('*'))]) {
+    const kids = Array.from(parent.childNodes)
+    if (kids.length < 2) continue
+    const row = ROW_CLASS_RE.test(classOf(parent)) || ROW_STYLE_RE.test(styleOf(parent))
+    for (let i = 1; i < kids.length; i++) {
+      if (kids[i - 1]!.nodeType !== 1 || kids[i]!.nodeType !== 1) continue
+      const a = kids[i - 1] as DomElement
+      const b = kids[i] as DomElement
+      if (BLOCK_TAGS.has(a.tagName.toLowerCase()) || BLOCK_TAGS.has(b.tagName.toLowerCase())) continue
+      const layered = [a, b].find((el) => LAYERED_RE.test(classOf(el)) || LAYERED_STYLE_RE.test(styleOf(el)))
+      if (layered && plainText(a) && plainText(a) === plainText(b)) {
+        layered.remove()
+        continue
+      }
+      if (!row && !standsApart(a) && !standsApart(b)) continue
+      const before = a.textContent ?? ''
+      const after = b.textContent ?? ''
+      if (!/[\p{L}\p{N},.;:!?)]$/u.test(before) || !/^[\p{L}\p{N}(]/u.test(after)) continue
+      if ([...before].length === 1 && [...after].length === 1) continue
+      ;(parent as unknown as MovableNode).insertBefore(doc.createTextNode(' ') as MovableNode, b as unknown as MovableNode)
+    }
+  }
+}
+
 const BLOCK_TAGS = new Set([
   'address', 'article', 'aside', 'body', 'dd', 'details', 'div', 'dl', 'dt', 'fieldset', 'figcaption', 'figure',
   'footer', 'header', 'hr', 'main', 'nav', 'p', 'section', 'summary', 'caption',
@@ -196,6 +242,9 @@ const isSentence = (t: string) => {
   return (/[.!?]["')\]’”]?$/.test(t) && words >= 12) || /[.!?]\s+\p{Lu}/u.test(t) || words >= 30
 }
 
+/** What makes a link a card (a news item: label, date, title) rather than words in a sentence. */
+const CARD_CONTENT = 'div, p, h1, h2, h3, h4, h5, h6, ul, ol, figure, article, section'
+
 /** Walks rendered-order DOM into Markdown blocks (see markdown/render.ts for the format). */
 function toBlocks(root: DomNode, base: string | null): Block[] {
   const blocks: Block[] = []
@@ -250,7 +299,13 @@ function toBlocks(root: DomNode, base: string | null): Block[] {
       return
     }
     if (tag === 'a') {
+      const card = el.querySelectorAll(CARD_CONTENT).length > 0
+      // A card is an entry of its own, so ten news items are ten lines, not one; a card for a CMS test entry
+      // ("/news/dummyyyy"), whose page is never indexed either, isn't listed.
+      if (card && isPlaceholderSlug(el.getAttribute('href'))) return
+      if (card) flush()
       inline += inlineMarkdown(el, base)
+      if (card) flush()
       return
     }
     if (tag === 'br') {
@@ -398,6 +453,22 @@ function dataLinks(doc: { querySelectorAll: (s: string) => ArrayLike<DomElement>
   return out
 }
 
+/** Letters and digits only, to compare text whatever its spacing and markup. */
+const squash = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')
+
+/** Whether at least half of a text's lines (by length) are found in the page's own content. */
+function comesFrom(text: string, pageWords: string): boolean {
+  let all = 0
+  let found = 0
+  for (const line of text.split('\n')) {
+    const words = squash(line.replace(/\]\([^)]*\)/g, ']'))
+    if (words.length < 12) continue
+    all += words.length
+    if (pageWords.includes(words)) found += words.length
+  }
+  return all === 0 || found >= all / 2
+}
+
 function robotsDirectives(values: (string | null)[]): { noindex: boolean; nofollow: boolean } {
   const all = values.filter(Boolean).join(',').toLowerCase()
   return { noindex: /\b(noindex|none)\b/.test(all), nofollow: /\b(nofollow|none)\b/.test(all) }
@@ -479,7 +550,11 @@ export function extractPage(html: string, pageUrl: string, opts: { xRobotsTag?: 
   const title = (metaContent('meta[property="og:title"]') ?? titleTag) || null
 
   revealStreamedSegments(doc as unknown as StreamDoc)
-  if (doc.documentElement) stripHidden(doc.documentElement)
+  if (doc.documentElement) {
+    stripHidden(doc.documentElement)
+    // Before Readability, which drops the class names this reads.
+    spaceApart(doc.documentElement, document as unknown as { createTextNode: (s: string) => unknown })
+  }
 
   // The page's main content without site chrome: <main> when it has one, else the body. Built from a copy first,
   // because Readability changes the document it reads. Inside <main>, a <header> or <footer> belongs to the content
@@ -488,12 +563,16 @@ export function extractPage(html: string, pageUrl: string, opts: { xRobotsTag?: 
   const chrome = 'nav, aside, [role="navigation"], [role="banner"], [role="contentinfo"]'
   const main = doc.querySelector('main, [role="main"]')
   let mainText = ''
+  let mainWords = ''
   let facets: Facet[] = []
+  let visibleDate: string | null = null
   const root = main ?? doc.body
   if (root) {
     const copy = (root as unknown as { cloneNode: (deep: boolean) => DomElement }).cloneNode(true)
     for (const el of Array.from(copy.querySelectorAll(main ? chrome : `${chrome}, header, footer`))) el.remove()
     facets = readFacets(copy as unknown as Parameters<typeof readFacets>[0])
+    visibleDate = readVisibleDate(copy as unknown as Parameters<typeof readVisibleDate>[0])
+    mainWords = squash(copy.textContent ?? '')
     mainText = renderBlocks(toBlocks(copy, base), MAX_BODY_CHARS)
   }
 
@@ -511,10 +590,11 @@ export function extractPage(html: string, pageUrl: string, opts: { xRobotsTag?: 
   }
   // Readability picks one article block. On a page of equal sections (offices, team, services) it can keep one and
   // drop the rest; when it kept less than half of the main content, the whole main content is used instead.
-  if (!text || text.length < mainText.length * 0.5) text = mainText
+  // On a page with little text of its own it can also pick the site's footer blurb, which is on every page.
+  if (!text || text.length < mainText.length * 0.5 || (mainText && !comesFrom(text, mainWords))) text = mainText
   // Readability keeps the article and drops side panels; a case study's "Industry: FMCG" is often only there.
   const missing = missingFacetLines(facets, text)
   if (text && missing.length) text = `${missing.map(escapeInline).join('\n')}\n\n${text}`
 
-  return { title: title?.slice(0, 1000) ?? null, language, canonical, noindex, nofollow, text, links, meta, facets, structured, placeholder: isPlaceholderTitle(title) }
+  return { title: title?.slice(0, 1000) ?? null, language, canonical, noindex, nofollow, text, links, meta, facets, structured, visibleDate, placeholder: isPlaceholderTitle(title) }
 }

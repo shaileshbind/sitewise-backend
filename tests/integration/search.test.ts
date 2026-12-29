@@ -12,7 +12,7 @@ import { getPool } from '@/rag/db/pool'
 import { ensureWebsiteSource } from '@/rag/db/repositories/crawl'
 import { upsertWebsiteDocument } from '@/rag/db/repositories/documents'
 import { withPlatformTx, withProjectTx } from '@/rag/db/tx'
-import { hybridSql } from '@/rag/retrieval/hybrid'
+import { hybridSql, pagesForPeriod } from '@/rag/retrieval/hybrid'
 import { noAnswerText } from '@/rag/retrieval/answer'
 import { runSearch } from '@/rag/retrieval/search'
 import { newConversation, sealConversation, withTurn } from '@/rag/conversation/state'
@@ -113,6 +113,7 @@ async function search(key: string | null, query: unknown, headers: Record<string
     body: (await res.json()) as {
       answer?: string
       insufficientContext?: boolean
+      answerType?: string
       sources?: { id: string; pageId: string; url: string; title: string; similarity: number | null }[]
       usage?: { inputTokens: number; outputTokens: number; estimated: boolean }
       conversation?: { id: string; turn: number; token: string }
@@ -682,3 +683,55 @@ describe('conversations (follow-up questions)', () => {
   })
 })
 
+describe('latest news and the source of an answer', () => {
+  const dated = async (url: string, title: string, body: string, metadata: Record<string, unknown>) => {
+    await addDoc(A, url, title, body)
+    await rawAs({ scope: 'platform' }, `UPDATE rag_documents SET metadata = $3 WHERE project_id = $1 AND normalized_url = $2`, [A, url, JSON.stringify(metadata)])
+  }
+
+  it('"latest" starts from the news listing and the newest dated articles, never from undated ones', async () => {
+    await dated('https://acme.example/media/news', 'News', 'Plant opens, 18 December 2026. Results are out, 10 August 2026.', { pageType: 'blog' })
+    await dated('https://acme.example/media/news/results', 'Results', 'Results are out for the year.', { pageType: 'blog', publishedAt: '2026-08-10' })
+    await dated('https://acme.example/media/news/plant', 'Plant opens', 'The new plant opens its doors.', { pageType: 'blog', publishedAt: '2026-12-18' })
+    await dated('https://acme.example/blog/bearing-basics', 'Bearing basics', 'What a bearing is and does.', { pageType: 'blog' })
+    await drain(queue, { queue } as never)
+    const pages = await withProjectTx(projectCtx(A), (db) => pagesForPeriod(db, 'latest'))
+    expect(pages.map((p) => p.sourceUrl)).toEqual(['https://acme.example/media/news', 'https://acme.example/media/news/plant', 'https://acme.example/media/news/results'])
+    expect((await withProjectTx(projectCtx(A), (db) => pagesForPeriod(db, '2026-12'))).map((p) => p.title)).toEqual(['Plant opens'])
+  })
+
+  it('"share the source" gives the pages the last answer cited, without another answer call', async () => {
+    registerChatProvider('bedrock', () => ({
+      ...faithfulModel,
+      async generate(req) {
+        const routing = 'asks_source' in ((req.jsonSchema as { properties?: object }).properties ?? {})
+        if (routing && req.user.includes('share the source')) return { text: JSON.stringify({ question: 'Source of the answer', asks_source: true }), promptTokens: 40, completionTokens: 10 }
+        return faithfulModel.generate(req)
+      },
+    }))
+    const first = await search(aSecret, 'How heavy is the XJ-9000 widget?')
+    prompts.length = 0
+    const r = await search(aSecret, { query: 'Can you share the source?', conversation: first.body.conversation!.token })
+    expect(r.body).toMatchObject({ insufficientContext: false, answerType: 'answer' })
+    expect(r.body.answer).toMatch(/^That answer came from this page:\n- .+ \[c1\]$/)
+    expect(r.body.sources!.map((s) => s.url)).toEqual(first.body.sources!.map((s) => s.url))
+    expect(answerPrompts()).toHaveLength(0)
+    // Asked with nothing before it, it is an ordinary question.
+    expect((await search(aSecret, 'Can you share the source?')).body.insufficientContext).toBe(true)
+  })
+
+  it('a second search that finds the same passages is not asked again', async () => {
+    let answers = 0
+    registerChatProvider('bedrock', () => ({
+      provider: 'bedrock',
+      model: 'fake-chat',
+      async generate(req) {
+        if ('question' in ((req.jsonSchema as { properties?: object }).properties ?? {})) return { text: JSON.stringify({ question: 'Acme parking', broader_query: 'Acme parking' + ' places' }), promptTokens: 40, completionTokens: 10 }
+        answers++
+        return { text: JSON.stringify({ answerable: false, answer: '', cited_ids: [] }), promptTokens: 100, completionTokens: 20 }
+      },
+    }))
+    expect((await search(aSecret, 'Is there parking at Acme?')).body.answerType).toBe('not_found')
+    expect(answers).toBe(1)
+  })
+})

@@ -218,9 +218,14 @@ export async function passagesOfPages(db: ProjectDb, documentIds: string[], quer
 
 const MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december']
 
+/** The address of a page that lists news, posts or events: its last part names the kind ("/media/news", "/blog"). */
+const LISTING_URL_RE = '/(news|newsroom|blogs?|articles?|insights|stories|events?|press|press-releases|media|media-[a-z]+|updates|announcements)/?$'
+
 /**
  * For a question about a time ("in November 2026", "latest news"): pages published then, or naming the month in their
- * title or address; for "latest", the newest articles. First passage of each, newest first, at most five.
+ * title or address. For "latest": the pages that list news and posts, which show every item with its date, then the
+ * newest articles with a known date. An article without a date is no evidence of what is new, so it isn't offered as
+ * such (it can still be found by the search itself). First passage of each, at most five.
  */
 export async function pagesForPeriod(db: ProjectDb, period: string): Promise<RetrievedChunk[]> {
   const latest = period === 'latest'
@@ -231,13 +236,13 @@ export async function pagesForPeriod(db: ProjectDb, period: string): Promise<Ret
      FROM rag_documents d
      JOIN rag_document_chunks c ON c.project_id = $1 AND c.document_id = d.id AND c.chunk_index = 0 AND ${LIVE}
      WHERE d.project_id = $1 AND (
-       ($2::boolean AND d.metadata->>'pageType' = 'blog')
+       ($2::boolean AND d.metadata->>'pageType' = 'blog' AND (d.metadata->>'publishedAt' IS NOT NULL OR d.normalized_url ~* $5))
        OR ($3::text IS NOT NULL AND coalesce(d.metadata->>'publishedAt', '') LIKE $3 || '%')
        OR ($4::text IS NOT NULL AND (d.title ILIKE '%' || $4 || '%' OR d.normalized_url ILIKE '%' || $4 || '%'))
      )
-     ORDER BY coalesce(d.metadata->>'publishedAt', d.metadata->>'modifiedAt', '') DESC, d.id DESC
+     ORDER BY ($2::boolean AND d.normalized_url ~* $5) DESC, coalesce(d.metadata->>'publishedAt', d.metadata->>'modifiedAt', '') DESC, d.id DESC
      LIMIT 5`,
-    [db.ctx.projectId, latest, latest ? null : month ? `${year}-${month}` : year, monthName],
+    [db.ctx.projectId, latest, latest ? null : month ? `${year}-${month}` : year, monthName, LISTING_URL_RE],
   )
   return rows.map(toChunk)
 }

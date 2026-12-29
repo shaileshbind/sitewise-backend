@@ -22,6 +22,8 @@ export type ChatRequest = {
   maxOutputTokens: number
   jsonSchema: Record<string, unknown>
   signal?: AbortSignal
+  /** Time limit of one try, for a call a visitor waits on; the provider's own (long) limit otherwise. */
+  timeoutMs?: number
 }
 
 export type ChatResult = { text: string; promptTokens: number; completionTokens: number }

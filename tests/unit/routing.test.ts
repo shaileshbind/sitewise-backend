@@ -3,11 +3,12 @@ import { describe, expect, it } from 'vitest'
 import { analyseRows, helpTopicsOf, starterQuestionsOf } from '@/rag/domain/siteAnalysis'
 import { possessive, publicUrlOf, siteProfile } from '@/rag/domain/siteProfile'
 import { widgetConfigSchema } from '@/rag/domain/websiteConfig'
-import { answerTypeOf, finaliseAnswer, fixListCount, sanitiseAnswer } from '@/rag/retrieval/answer'
+import { answerTypeOf, dropRepeatedList, finaliseAnswer, fixListCount, sanitiseAnswer, sourcesReply } from '@/rag/retrieval/answer'
 import type { RetrievedChunk } from '@/rag/retrieval/hybrid'
 import { fuseRankings } from '@/rag/retrieval/hybrid'
 import { defaultClassification, parseClassification } from '@/rag/retrieval/intent'
-import { answerLanguage, buildContext, systemPrompt } from '@/rag/retrieval/prompt'
+import { answerLanguage, buildContext, growWithinBudget, systemPrompt } from '@/rag/retrieval/prompt'
+import { bestPassages } from '@/rag/retrieval/search'
 import { readSmallTalk, smallTalkAnswer } from '@/rag/retrieval/smallTalk'
 
 const row = (url: string, o: { title?: string; siteName?: string; canonical?: string; emails?: string[] } = {}) => ({
@@ -122,8 +123,10 @@ describe('intent routing', () => {
       filterTerms: ['FMCG'],
       period: null,
       broaderQuery: 'Acme clients',
+      asksSource: false,
       classified: true,
     })
+    expect(parseClassification(JSON.stringify({ question: 'Source of the answer', asks_source: true }), 'share the source?')).toMatchObject({ asksSource: true })
     // A rewrite-only reply (older shape) still works; nonsense doesn't.
     expect(parseClassification('{"question":"Who founded Acme?"}', 'who founded it')).toMatchObject({ intent: 'site_question', standaloneQuery: 'Who founded Acme?' })
     expect(parseClassification(JSON.stringify({ question: 'x', intent: 'hack', period: '2026-11' }), 'x')).toMatchObject({ intent: 'site_question', period: '2026-11' })
@@ -198,6 +201,72 @@ describe('answers', () => {
     const r = finaliseAnswer(answer({ answerable: false }), sources, { maxChars: 1000, meetsThreshold: true, siteName: 'Acme', contactEmail: 'hi@acme.test' })
     expect(r.answer).toBe("I couldn't find an answer to that on the Acme website. You can also write to hi@acme.test.")
     expect(answerTypeOf(r)).toBe('not_found')
+  })
+
+  it('an answer that names its sources but forgot the markers is marked where the sources support it', () => {
+    const team = buildContext([chunk('1', 'team', 'Asha Rao, Managing Director. Ben Lee, Finance Director.'), chunk('2', 'plants', 'Our plants are in Pune and Jalna.')]).sources
+    const o = { maxChars: 1000, meetsThreshold: true }
+    const list = finaliseAnswer(answer({ answer: 'The leaders are:\n- Asha Rao, Managing Director\n- Ben Lee, Finance Director', cited_ids: ['c1', 'c2'] }), team, o)
+    expect(list).toMatchObject({ grounded: true, answer: 'The leaders are:\n- Asha Rao, Managing Director [c1]\n- Ben Lee, Finance Director [c1]' })
+    expect(list.citations.map((c) => c.pageId)).toEqual(['team'])
+    // Naming an id proves nothing: a made-up answer, an unknown id or no id at all is still refused.
+    expect(finaliseAnswer(answer({ answer: 'The company was bought by Globex for nine billion dollars last winter.', cited_ids: ['c1', 'c2'] }), team, o).grounded).toBe(false)
+    expect(finaliseAnswer(answer({ answer: 'Asha Rao is the Managing Director.', cited_ids: ['c9'] }), team, o).grounded).toBe(false)
+    expect(finaliseAnswer(answer({ answer: 'Asha Rao is the Managing Director.', cited_ids: [] }), team, o).grounded).toBe(false)
+    // Markers the model did write are left as they are.
+    expect(finaliseAnswer(answer({ answer: 'Asha Rao is the Managing Director [c1]. The plants are in Pune and Jalna.', cited_ids: ['c1', 'c2'] }), team, o).answer).toBe(
+      'Asha Rao is the Managing Director [c1]. The plants are in Pune and Jalna.',
+    )
+  })
+
+  it('"share the source" names the pages the last answer cited, once each, untitled ones by their address', () => {
+    const pages = [chunk('1', 'about'), chunk('2', 'about'), { ...chunk('3', 'media/news'), title: null }]
+    const r = sourcesReply(pages, { english: true })
+    expect(r.answer).toBe('That answer came from these pages:\n- Page about [c1]\n- news [c2]')
+    expect(r.citations.map((c) => [c.id, c.url])).toEqual([
+      ['c1', 'https://staging.acme.test/about'],
+      ['c2', 'https://staging.acme.test/media/news'],
+    ])
+    expect(sourcesReply(pages.slice(0, 1), { english: false }).answer).toBe('- Page about [c1]')
+  })
+
+  it('a list written out in a sentence and again line by line is given once', () => {
+    const list = '- Ms. Asha Rao, Managing Director [c1]\n- Mr. Ben Lee, Finance Director [c1]\n- Dr Cy Roy, Head of Engineering [c1]'
+    const twice = `The leader of Acme is Ms. Asha Rao, Managing Director [c2]. The wider team is: Ms. Asha Rao, Managing Director; Mr. Ben Lee, Finance Director; Dr Cy Roy, Head of Engineering [c1].\n${list}`
+    expect(dropRepeatedList(twice)).toBe(`The leader of Acme is Ms. Asha Rao, Managing Director [c2].\n${list}`)
+    expect(dropRepeatedList(`The team includes Ms. Asha Rao, Managing Director [c1]; Mr. Ben Lee, Finance Director [c1]; and Dr Cy Roy, Head of Engineering [c1].\n${list}`)).toBe(list)
+    // A lead-in that names one or two items, or an answer without a list, is left alone.
+    const once = `Acme is led by Ms. Asha Rao, Managing Director [c1]. The team is:\n${list}`
+    expect(dropRepeatedList(once)).toBe(once)
+    expect(dropRepeatedList('Pune, Goa and Delhi [c1].')).toBe('Pune, Goa and Delhi [c1].')
+  })
+
+  it("doesn't say what \"the sources\" lack either", () => {
+    expect(sanitiseAnswer("The sources don't list bearing types.", 1000)).toBe("This website doesn't list bearing types.")
+    expect(sanitiseAnswer("The sources give two sizes, but the sources don't contain prices.", 1000)).toBe("The website gives two sizes, but this website doesn't contain prices.")
+    const o = { maxChars: 1000, meetsThreshold: true }
+    expect(finaliseAnswer(answer({ answer: 'The history is about offices, so I\'ll take "it" to mean Pune. The office is at 1 Main Road [c1].', cited_ids: ['c1'] }), sources, o).answer).toBe('The office is at 1 Main Road [c1].')
+    expect(finaliseAnswer(answer({ answer: 'The history of Acme goes back to 1965 [c2].', cited_ids: ['c2'] }), sources, o).answer).toBe('The history of Acme goes back to 1965 [c1].')
+    expect(sanitiseAnswer("I couldn't find a founder in the sources on this website.", 1000)).toBe("I couldn't find a founder on this website.")
+  })
+
+  it('a list question gives its best pages in full as far as the budget goes, and drops none', () => {
+    const long = (id: string) => chunk(id, id, 'Plant address line with street and city. '.repeat(40))
+    const full = [long('1'), long('2'), long('3')]
+    const short = full.map((c) => ({ ...c, content: c.content.slice(0, 200) }))
+    const grown = growWithinBudget(short, full, 700)
+    expect(grown.map((c) => c.chunkId)).toEqual(['1', '2', '3'])
+    expect(grown[0]!.content).toBe(full[0]!.content)
+    expect(grown[2]!.content).toBe(short[2]!.content)
+    expect(buildContext(grown, 700).sources).toHaveLength(3)
+    expect(growWithinBudget(short, full, 100_000)).toEqual(full)
+  })
+
+  it("each part of a question brings its first passage and the one with its rarest words", () => {
+    const ranked = [{ ...chunk('1', 'contact'), keywordRank: 2 }, { ...chunk('2', 'about'), keywordRank: null }, { ...chunk('3', 'news'), keywordRank: 7 }]
+    expect(bestPassages(ranked).map((c) => c.documentId)).toEqual(['contact', 'news'])
+    expect(bestPassages([chunk('1', 'x')]).map((c) => c.documentId)).toEqual(['x'])
+    expect(bestPassages([])).toEqual([])
   })
 
   it('fuses several queries: pages a list must see first, then passages several queries found', () => {

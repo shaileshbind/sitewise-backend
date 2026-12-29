@@ -68,6 +68,27 @@ function relatedPages(ids: readonly string[], byLabel: Map<string, LabelledSourc
 }
 
 export type Citation = { id: string; pageId: string; title: string | null; url: string; snippet: string; similarity: number | null }
+
+/**
+ * The reply to "can you share the source?": the pages the previous answer cited, by title, with their links as
+ * citations. Built here, never by the model, so it can only name pages that answer really cited.
+ */
+export function sourcesReply(pages: LabelledSource['chunk'][], o: { urlOf?: UrlOf; english: boolean }): { answer: string; citations: Citation[] } {
+  const urlOf = o.urlOf ?? storedUrl
+  const seen = new Set<string>()
+  const citations: Citation[] = []
+  for (const p of pages) {
+    if (seen.has(p.documentId)) continue
+    seen.add(p.documentId)
+    citations.push({ id: `c${citations.length + 1}`, pageId: p.documentId, title: p.title, url: urlOf(p), snippet: snippetOf(p.content, p.pageDescription), similarity: p.similarity })
+  }
+  // A page without a title is named by the last part of its address ("/media-overview/news" → "news").
+  const nameOf = (c: Citation) => sanitiseAnswer(c.title ?? '', 200) || (/^https?:\/\/[^/]+(?:\/[^?#]*)?\/([\w-]+)\/?(?:[?#]|$)/.exec(c.url)?.[1] ?? 'Home').replace(/[-_]+/g, ' ')
+  const lines = citations.map((c) => `- ${nameOf(c)} [${c.id}]`)
+  const lead = citations.length === 1 ? 'That answer came from this page:' : 'That answer came from these pages:'
+  return { answer: [...(o.english ? [lead] : []), ...lines].join('\n'), citations }
+}
+
 export type FinalAnswer = {
   answer: string
   grounded: boolean
@@ -124,16 +145,25 @@ export function sanitiseAnswer(text: string, maxChars: number): string {
     .replace(/\bwww\.\S+/gi, '')
     // Talk of where the facts come from reads as a machine, not the site's own assistant ("…in the sources.").
     .replace(/\b(?:in|from|within) (?:the|my|these|those) (?:provided )?(?:sources|context|passages|documents|information(?: (?:I have|available|provided))?)\b/gi, 'on this website')
+    // "The sources don't list…": this website doesn't.
+    .replace(/\b(the|these|my) (?:sources|passages) (?:don['’]t|do not) (?=[a-z])/gi, (_m, det: string) => `${det[0] === det[0]!.toUpperCase() ? 'This' : 'this'} website doesn't `)
     // "the sources show", "Acme's sources list": the website does.
-    .replace(/\b((?:[\p{L}\p{N}&.-]+['’]s?)|the|these|my) (?:sources|passages) (show|list|say|mention|state|indicate|describe|include)\b/giu, (_m, owner: string, verb: string) =>
+    .replace(/\b((?:[\p{L}\p{N}&.-]+['’]s?)|the|these|my) (?:sources|passages) (show|list|say|name|mention|state|indicate|describe|include|give|provide|cover|contain|offer)\b/giu, (_m, owner: string, verb: string) =>
       `${/['’]s?$/.test(owner) ? owner : owner[0] === owner[0]!.toUpperCase() ? 'The' : 'the'} website ${verb}s`,
     )
+    .replace(/\b(on this website)(?:,? on this website)+\b/gi, '$1')
     .replace(/[ \t]+/g, ' ')
     .replace(/ *\n */g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
     .slice(0, maxChars)
 }
+
+/**
+ * How the model read the question, said before the answer: "The history is about pumps, so I'll take "its" to mean
+ * them." The visitor asked for the answer, and "the history" is the prompt's word, not theirs.
+ */
+const READING_REMARK = /^(?:the (?:history|conversation|earlier (?:answer|question)) (?:is|was) about\b|(?:i['’]ll|i will|i['’]m going to) (?:take|read|assume)\b|your question (?:is|was) (?:short|brief|unclear)\b|the question (?:is|was) (?:short|brief|unclear)\b)[^.!?\n]*(?:[.!?]\s+|:\s*\n+)(?=\S)/i
 
 /** A line that reads as prose: at least five words and a sentence end, unlike a heading, a title or a menu entry. */
 const hasSentence = (line: string) => /[.!?]["')\]’”]?(\s|$)/.test(line) && line.split(/\s+/).length >= 5
@@ -192,6 +222,37 @@ function renumberCitations(text: string, byLabel: Map<string, LabelledSource>, u
   return { text: renumbered, cited }
 }
 
+const MIN_SUPPORT = 0.3
+
+/**
+ * Citations for an answer that names its sources in `cited_ids` but forgot the [cN] markers in its text. About one
+ * answer in three came back like that for some questions, correct and complete, and was thrown away for a second
+ * search. Naming an id isn't proof, so each line keeps only the named sources that share enough of its words
+ * (longer words and numbers; all of them in a line as short as a name and a role). A line none of them supports
+ * stays unmarked, and an answer with no supported line is still refused.
+ */
+export function markCitations(text: string, citedIds: readonly string[], byLabel: Map<string, LabelledSource>): string {
+  const words = (s: string) => new Set(s.toLowerCase().match(/[\p{L}]{4,}|\p{N}{2,}/gu) ?? [])
+  const cited = [...new Set(citedIds.map((id) => id.trim().toLowerCase()))].flatMap((id) => {
+    const s = byLabel.get(id)
+    return s ? [{ id, words: words(`${s.chunk.title ?? ''} ${s.chunk.headingContext ?? ''} ${s.chunk.content}`) }] : []
+  })
+  if (cited.length === 0) return text
+  return text
+    .split('\n')
+    .map((line) => {
+      const own = [...words(line)]
+      // A lead-in ("Here are the leaders:") is supported by the lines after it.
+      if (own.length === 0 || line.trimEnd().endsWith(':')) return line
+      const needed = own.length < 3 ? 1 : MIN_SUPPORT
+      const scored = cited.map((c) => ({ id: c.id, share: own.filter((w) => c.words.has(w)).length / own.length }))
+      const best = Math.max(...scored.map((s) => s.share))
+      const ids = scored.filter((s) => s.share >= needed && s.share >= best * 0.7).map((s) => `[${s.id}]`)
+      return ids.length ? `${line.trimEnd()} ${ids.join('')}` : line
+    })
+    .join('\n')
+}
+
 const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen', 'twenty']
 const LIST_ITEM = /^(?:- |\d{1,2}\. )/
 const COUNT = new RegExp(`\\b(${NUMBER_WORDS.slice(2).join('|')}|[2-9]|[1-4]\\d)\\b`, 'gi')
@@ -221,6 +282,32 @@ export function fixListCount(text: string, sourceText: string): string {
       return token[0] === token[0]!.toUpperCase() ? word.charAt(0).toUpperCase() + word.slice(1) : word
     })
   return [lead, ...lines.slice(first)].join('\n')
+}
+
+/** A sentence end: not after an initial or a short title ("Ms.", "Mr.", "Dr."), which are never followed by a citation. */
+const SENTENCE_END = /(?:\]|[\p{L}\p{N})]{4,})[.!?]\s+(?=\p{Lu})/gu
+
+/**
+ * A list given twice: run together in the text before it ("The team is: Asha Rao, Director; Ben Lee, …") and then
+ * line by line. The sentence that repeats at least three items, and most of the list, goes; what came before it
+ * ("The company is led by Asha Rao.") stays.
+ */
+export function dropRepeatedList(text: string): string {
+  const lines = text.split('\n')
+  const first = lines.findIndex((l) => LIST_ITEM.test(l))
+  if (first <= 0) return text
+  const plain = (s: string) => s.replace(/\s*\[c\d{1,3}\]/g, '').trim()
+  const items = lines.slice(first).filter((l) => LIST_ITEM.test(l)).map((l) => plain(l.replace(LIST_ITEM, '')).replace(/[.;,]$/, ''))
+  const lead = lines.slice(0, first).join('\n').trimEnd()
+  const starts = [0, ...Array.from(lead.matchAll(SENTENCE_END), (m) => m.index + m[0].length)]
+  const kept = starts
+    .map((s, i) => lead.slice(s, starts[i + 1] ?? lead.length))
+    .filter((sentence) => {
+      const said = plain(sentence).replace(/\s*\[c\d{1,3}\]/g, '')
+      const repeated = items.filter((item) => item.length >= 4 && said.includes(item)).length
+      return repeated < 3 || repeated < items.length * 0.6
+    })
+  return kept.length === starts.length ? text : [kept.join('').trimEnd(), ...lines.slice(first)].filter(Boolean).join('\n')
 }
 
 export function finaliseAnswer(
@@ -254,14 +341,16 @@ export function finaliseAnswer(
     return none(relatedPages(parsed.related_ids, byLabel, urlOf))
   }
   // Strip markers for ids that weren't given to the model.
-  let text = parsed.answer.replace(/\[\s*(c\d{1,3})\s*\]/gi, (m, id: string) => (byLabel.has(id.toLowerCase()) ? `[${id.toLowerCase()}]` : ''))
+  let text = parsed.answer.trim().replace(READING_REMARK, '').replace(/\[\s*(c\d{1,3})\s*\]/gi, (m, id: string) => (byLabel.has(id.toLowerCase()) ? `[${id.toLowerCase()}]` : ''))
   text = sanitiseAnswer(text, o.maxChars)
+  if (!/\[c\d{1,3}\]/.test(text)) text = markCitations(text, parsed.cited_ids, byLabel)
 
   // Every marker left in the text names a source given to the model; only those count as cited.
   const used = new Set<string>()
   for (const m of text.matchAll(/\[(c\d{1,3})\]/g)) used.add(m[1]!)
 
-  const renumbered = renumberCitations(text, byLabel, used)
+  // Renumbered after a repeated list is dropped, so no citation is left that only the dropped copy used.
+  const renumbered = renumberCitations(dropRepeatedList(text), byLabel, used)
   const citations = renumbered.cited.map(({ id, source: s }) => ({
     id,
     pageId: s.chunk.documentId,

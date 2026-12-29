@@ -17,11 +17,11 @@ import { ApiError } from '../http/errors'
 import { consumeRateLimit } from '../http/rateLimit'
 import { log } from '../logging/logger'
 import type { ProjectContext } from '../tenancy/context'
-import { answerTypeOf, finaliseAnswer, noAnswerText, type AnswerType, type Citation, type FinalAnswer } from './answer'
+import { answerTypeOf, finaliseAnswer, noAnswerText, sourcesReply, type AnswerType, type Citation, type FinalAnswer } from './answer'
 import { expandToSections, fuseRankings, pagesForPeriod, pagesMatchingAll, passagesOfPages, projectTextConfigs, selectChunks, type RetrievedChunk } from './hybrid'
 import { CLASSIFY_JSON_SCHEMA, classifierSystemPrompt, classifierUserPrompt, defaultClassification, languageName, parseClassification, type Classification, type Intent } from './intent'
 import { searchProvider } from './provider'
-import { ANSWER_JSON_SCHEMA, answerLanguage, buildContext, DEFAULT_CONTEXT_TOKENS, LIST_CONTEXT_TOKENS, systemPrompt, userPrompt, type LabelledSource } from './prompt'
+import { ANSWER_JSON_SCHEMA, answerLanguage, buildContext, DEFAULT_CONTEXT_TOKENS, growWithinBudget, LIST_CONTEXT_TOKENS, systemPrompt, userPrompt, type LabelledSource } from './prompt'
 import { redactQuery } from './redact'
 import { greetingBack, readSmallTalk, smallTalkAnswer, type SmallTalk } from './smallTalk'
 
@@ -255,6 +255,8 @@ const joinQuestions = (earlier: string, question: string) => normaliseQueryText(
 
 /** Classification waits at most this long; the search for the question as asked goes on without it. */
 const CLASSIFY_TIMEOUT_MS = 4_000
+/** One try of the answer call: the longest answers take under ten seconds, so a stalled one is retried, not waited for. */
+const ANSWER_TIMEOUT_MS = 20_000
 
 /**
  * Intent routing (./intent): one short call to the answer model, side by side with the search for the question as
@@ -328,6 +330,12 @@ function wordOverlap(a: string, b: string): number {
   const y = words(b)
   const shared = [...x].filter((w) => y.has(w)).length
   return x.size + y.size === 0 ? 1 : shared / (x.size + y.size - shared)
+}
+
+/** The passage a query ranks first, and the one with its rarest words ("Austin"), when that is another. */
+export function bestPassages(ranked: RetrievedChunk[]): RetrievedChunk[] {
+  const byWords = ranked.reduce<RetrievedChunk | null>((best, c) => (c.keywordRank !== null && c.keywordRank > (best?.keywordRank ?? 0) ? c : best), null)
+  return [ranked[0], byWords].filter((c): c is RetrievedChunk => !!c)
 }
 
 /** Distinct queries worth a search of their own: not the one already searched, at most three. */
@@ -451,6 +459,18 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
     // Small talk the quick check missed ("kaise ho?"), or a question about the assistant itself: the same fixed reply.
     if (cls.classified && (cls.intent === 'smalltalk' || cls.intent === 'identity')) return await finish(chatReply([cls.intent === 'identity' ? 'identity' : 'greeting'], cls.intent), 'answered')
 
+    const urlOf = (chunk: RetrievedChunk) => publicUrlOf(chunk.sourceUrl, chunk.canonicalUrl, profile.publicBaseUrl)
+    const previousPages = history[history.length - 1]?.p ?? []
+    // "Can you share the source?" is about the answer just given, not something to search the website for.
+    if (cls.asksSource && previousPages.length) {
+      const pages = await withProjectTx(ctx, (db) => passagesOfPages(db, previousPages, cls.standaloneQuery, 1))
+      if (pages.length) {
+        selected = pages
+        const { answer, citations } = sourcesReply(pages, { urlOf, english: answerLanguage(cls.language) === null })
+        return await finish({ answer, grounded: true, answerType: 'answer', intent, citations, relatedQuestions: [], usage: usageWith(null) }, 'answered')
+      }
+    }
+
     const searching = Date.now()
     // The rewrite gets a search of its own when it says something else: a follow-up resolved, typos fixed, a translation.
     const rewritten = history.length > 0 || wordOverlap(cls.standaloneQuery, question) < 0.6
@@ -460,13 +480,15 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
     const lists = [...more.map((m) => m.retrieved), asked.retrieved]
     // Pages the answer must see: for a follow-up, the pages the previous answer cited ("the results of that?");
     // for a list question, every page with the filter terms; for a time, the pages of that time.
-    const previousPages = history[history.length - 1]?.p ?? []
     const { earlier, matching, ofPeriod } = await withProjectTx(ctx, async (db) => ({
       earlier: previousPages.length ? await passagesOfPages(db, previousPages, cls.standaloneQuery) : [],
       matching: cls.filterTerms.length ? await pagesMatchingAll(db, cls.filterTerms) : [],
       ofPeriod: cls.period ? await pagesForPeriod(db, cls.period) : [],
     }))
-    const mustSee = [...earlier, ...matching, ...ofPeriod]
+    // And the best passages of each query: of a question in two parts, pages about one part can fill the whole
+    // context, although a single page answers the other ("…, and what did they open in Austin?").
+    const bestOfEach = lists.length > 1 ? lists.flatMap(bestPassages) : []
+    const mustSee = [...earlier, ...matching, ...ofPeriod, ...bestOfEach]
     let fused = fuseRankings(lists, mustSee)
     const baseMode = selectionMode(client, cls.intent)
     // A list question with pages that carry its terms gets those pages and only a few others: every other passage is
@@ -477,16 +499,16 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
     /** Selection, parent expansion and context for one pass. */
     const prepare = async (candidates: RetrievedChunk[], m: SelectionMode) => {
       const chosen = selectChunks(candidates, { perDocument: m.perDocument, topK: m.topK })
-      const expanded = m.expand
-        ? await withProjectTx(ctx, (db) => expandToSections(db, chosen))
-        : chosen.map((c) => (m.maxChars ? { ...c, content: c.content.slice(0, m.maxChars) } : c))
-      return { chosen, context: buildContext(expanded, m.budgetTokens) }
+      const expanded = await withProjectTx(ctx, (db) => expandToSections(db, chosen))
+      // A list question sees many pages, each cut short. A list on one page (every plant, every leader) must not be
+      // cut, so the room that is left goes to the best pages in full.
+      const given = m.expand ? expanded : growWithinBudget(chosen.map((c) => ({ ...c, content: c.content.slice(0, m.maxChars) })), expanded, m.budgetTokens)
+      return { chosen, context: buildContext(given, m.budgetTokens) }
     }
     const first = await prepare(fused, mode)
     let context = first.context
     selected = first.chosen
     const { threshold, topSimilarity, meetsThreshold } = thresholdOf(client, selected)
-    const urlOf = (chunk: RetrievedChunk) => publicUrlOf(chunk.sourceUrl, chunk.canonicalUrl, profile.publicBaseUrl)
     const greeted = (text: string) => (greetBack ? `${greetBack} ${text}` : text)
     const debugBase = { threshold, topSimilarity, standaloneQuery: standalone, intent, classification: cls, queries: [question, ...queries] }
     const debugRetrieved = (): RetrievedForDebug[] =>
@@ -542,6 +564,7 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
           maxOutputTokens: Math.max(1024, maxAnswerTokens * 4),
           jsonSchema: ANSWER_JSON_SCHEMA,
           signal: o.signal,
+          timeoutMs: ANSWER_TIMEOUT_MS,
         })
       } catch (err) {
         // A refused or truncated answer is still billed: record and meter it, so it can't be used to spend for free.
@@ -581,7 +604,9 @@ export async function runSearch(ctx: ProjectContext, rawQuery: string, o: Search
       tokens += broader.queryTokens
       fused = fuseRankings([broader.retrieved, ...lists], mustSee)
       const again = await prepare(fused, { ...mode, topK: Math.max(mode.topK, 12), perDocument: Math.max(mode.perDocument, 3) })
-      if (again.context.sources.length) {
+      // Asking again about the same passages would only cost time.
+      const seen = new Set(context.sources.map((s) => s.chunk.chunkId))
+      if (again.context.sources.some((s) => !seen.has(s.chunk.chunkId))) {
         const second = await answerFrom(again.context, true)
         if (second.grounded) {
           final = second

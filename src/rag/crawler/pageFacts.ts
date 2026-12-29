@@ -213,6 +213,76 @@ export function isPlaceholderTitle(title: string | null): boolean {
   return PLACEHOLDER_TITLE_RE.test(t)
 }
 
+/**
+ * Whether a link leads to a CMS test entry, by the last part of its address ("/news/dummyyyyyy"). "/testing" alone
+ * doesn't count: unlike a page titled "Testing", its address may well be a real page about testing.
+ */
+export function isPlaceholderSlug(href: string | null): boolean {
+  const slug = (href ?? '').split(/[?#]/)[0]!.split('/').filter(Boolean).pop() ?? ''
+  return !/^test(?:ing)?$/i.test(slug) && isPlaceholderTitle(slug)
+}
+
+const MONTH_NAMES = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+const MONTH = '(jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)[a-z]*\\.?'
+const DAY = '(\\d{1,2})(?:st|nd|rd|th)?'
+const LEAD = '^(?:(?:published|posted|updated)(?: on)?:?\\s+)?'
+const DAY_FIRST_RE = new RegExp(`${LEAD}${DAY}\\s+${MONTH},?\\s+(\\d{4})$`, 'i')
+const MONTH_FIRST_RE = new RegExp(`${LEAD}${MONTH}\\s+${DAY},?\\s+(\\d{4})$`, 'i')
+const ISO_RE = /^(\d{4})-(\d{2})-(\d{2})(?:$|T)/
+
+/** A text that is a date and nothing else, as YYYY-MM-DD. "05/06/2026" is left out: its order can't be known. */
+export function parseDateText(raw: string): string | null {
+  const t = raw.replace(/\s+/g, ' ').trim()
+  if (t.length > 40) return null
+  const iso = ISO_RE.exec(t)
+  const dayFirst = DAY_FIRST_RE.exec(t)
+  const monthFirst = MONTH_FIRST_RE.exec(t)
+  const monthOf = (name: string) => MONTH_NAMES.indexOf(name.slice(0, 3).toLowerCase()) + 1
+  const parts = iso
+    ? [Number(iso[1]), Number(iso[2]), Number(iso[3])]
+    : dayFirst
+      ? [Number(dayFirst[3]), monthOf(dayFirst[2]!), Number(dayFirst[1])]
+      : monthFirst
+        ? [Number(monthFirst[3]), monthOf(monthFirst[1]!), Number(monthFirst[2])]
+        : null
+  if (!parts) return null
+  const [y, m, d] = parts as [number, number, number]
+  const date = new Date(Date.UTC(y, m - 1, d))
+  return y >= 1990 && y <= 2100 && date.getUTCMonth() === m - 1 && date.getUTCDate() === d ? date.toISOString().slice(0, 10) : null
+}
+
+/**
+ * The date an article shows with its title. Many sites print it on the page and nowhere in the metadata, and without
+ * it "latest news" can't tell new from old. Read between the start of the content and the first heading after the
+ * <h1>, never from links (cards of other articles); two different dates there mean a listing, so none is taken.
+ */
+export function readVisibleDate(root: El): string | null {
+  const dates = new Set<string>()
+  let titleSeen = false
+  let done = false
+  const visit = (node: El) => {
+    for (const child of Array.from(node.childNodes)) {
+      if (done) return
+      if (child.nodeType !== 1) continue
+      const tag = child.tagName.toLowerCase()
+      if (tag === 'a') continue
+      if (tag === 'h1') {
+        titleSeen = true
+        continue
+      }
+      if (/^h[2-6]$/.test(tag)) {
+        if (titleSeen) done = true
+        continue
+      }
+      const date = tag === 'time' ? (parseDateText(child.getAttribute('datetime') ?? '') ?? parseDateText(text(child))) : elementChildren(child).length === 0 ? parseDateText(text(child)) : null
+      if (date) dates.add(date)
+      else visit(child)
+    }
+  }
+  visit(root)
+  return titleSeen && dates.size === 1 ? [...dates][0]! : null
+}
+
 /** Types and dates from the page's schema.org JSON-LD blocks (read before scripts are removed). */
 export function readStructuredData(doc: { querySelectorAll: (sel: string) => ArrayLike<El> }): StructuredData {
   const types = new Set<string>()

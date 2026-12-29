@@ -278,6 +278,7 @@ export async function storePage(
   p: { key: string; page: ExtractedPage; res: { url: string; etag: string | null; lastModified: string | null }; crawlJobId: string | null },
 ): Promise<{ id: string; changed: boolean }> {
   const sourceId = await ensureWebsiteSource(db, db.ctx.projectId)
+  const pageType = pageTypeOf(p.key, p.page.meta.ogType, p.page.structured.types)
   const saved = await upsertWebsiteDocument(db, {
     sourceId,
     normalizedUrl: p.key,
@@ -287,13 +288,14 @@ export async function storePage(
     body: p.page.text,
     metadata: {
       ...p.page.meta,
-      publishedAt: p.page.meta.publishedAt ?? p.page.structured.datePublished,
+      // The date printed on an article counts when its metadata has none.
+      publishedAt: p.page.meta.publishedAt ?? p.page.structured.datePublished ?? (pageType === 'blog' ? p.page.visibleDate : null),
       modifiedAt: p.page.meta.modifiedAt ?? p.page.structured.dateModified,
       fetchedUrl: p.res.url,
       // The page's own canonical address, kept even when it is on another host: source links use it when it is on
       // the website's public origin (domain/siteProfile.ts publicUrlOf).
       canonicalUrl: p.page.canonical,
-      pageType: pageTypeOf(p.key, p.page.meta.ogType, p.page.structured.types),
+      pageType,
       structuredTypes: p.page.structured.types,
       facets: p.page.facets,
       extractor: EXTRACTOR_VERSION,

@@ -89,6 +89,48 @@ describe('Cohere Embed v4 on Bedrock', () => {
     expect(n).toBe(1)
   })
 
+  it('a stalled question is given up on quickly and tried again; one that never answers fails instead of hanging', async () => {
+    const stalling = (stalls: number) => {
+      const calls = { n: 0 }
+      const e = createBedrockEmbedder({
+        region: 'ap-south-1',
+        model: 'm',
+        dimensions: 4,
+        baseDelayMs: 1,
+        queryTimeoutsMs: [20, 20, 20],
+        embed: ({ texts, signal }) =>
+          ++calls.n <= stalls ? new Promise((_, reject) => signal!.addEventListener('abort', () => reject(new Error('Request aborted')))) : Promise.resolve(ok(texts.length)),
+      })
+      return { e, calls }
+    }
+    const once = stalling(1)
+    expect(await once.e.embedQuery('q')).toHaveLength(4)
+    expect(once.calls.n).toBe(2)
+    const always = stalling(99)
+    const err = await always.e.embedQuery('q').catch((x: unknown) => x)
+    expect(err).toBeInstanceOf(EmbeddingError)
+    expect((err as EmbeddingError).retryable).toBe(true)
+    expect(always.calls.n).toBe(3)
+  })
+
+  it('a caller that has gone away is not retried', async () => {
+    let n = 0
+    const gone = new AbortController()
+    const e = createBedrockEmbedder({
+      region: 'ap-south-1',
+      model: 'm',
+      dimensions: 4,
+      baseDelayMs: 1,
+      embed: async () => {
+        n++
+        gone.abort()
+        throw new Error('Request aborted')
+      },
+    })
+    await expect(e.embedQuery('q', gone.signal)).rejects.toThrow('aborted')
+    expect(n).toBe(1)
+  })
+
   it('rejects vectors of the wrong size', async () => {
     const e = createBedrockEmbedder({ region: 'ap-south-1', model: 'm', dimensions: 4, embed: async ({ texts }) => ok(texts.length, 3) })
     await expect(e.embedQuery('q')).rejects.toThrow(/expected 4/)

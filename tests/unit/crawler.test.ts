@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 
 import { chunkDocument } from '@/rag/chunking/chunker'
 import { cleanText, extractPage, hidesText } from '@/rag/crawler/extract'
-import { decodeCloudflareEmail, isPlaceholderTitle, pageTypeOf } from '@/rag/crawler/pageFacts'
+import { decodeCloudflareEmail, isPlaceholderTitle, pageTypeOf, parseDateText } from '@/rag/crawler/pageFacts'
 import { parseRobots, productToken } from '@/rag/crawler/robots'
 import { parseSitemap } from '@/rag/crawler/sitemap'
 import { inHostScope, looksLikeNonHtml, normalizeCrawlUrl, onSiteScheme } from '@/rag/crawler/urls'
@@ -365,6 +365,50 @@ describe('animated and placeholder content', () => {
     for (const t of ['Testing bearings for durability', 'Dummy loads explained', 'About us', null]) expect(isPlaceholderTitle(t)).toBe(false)
     const html = `<html><head><title>test-article</title></head><body><main><p>Some text that is long enough to count as a page of its own.</p></main></body></html>`
     expect(extractPage(html, 'https://site.test/news/x').placeholder).toBe(true)
+  })
+})
+
+describe('cards, animated words and dates', () => {
+  const page = (main: string, after = '') => `<html><body><main>${main}</main>${after}</body></html>`
+  const textOf = (main: string) => extractPage(page(main), 'https://site.test/media/news').text
+
+  it('words animated in one by one keep their spaces; plain inline markup and single letters stay joined', () => {
+    const word = (w: string) => `<span class="relative mr-[0.25em] inline-block"><span aria-hidden="true" class="absolute opacity-20">${w}</span><span style="opacity:0.2">${w}</span></span>`
+    expect(textOf(`<p>${['At', 'Acme,', 'a', 'culture', 'of', 'innovation'].map(word).join('')}</p>`)).toBe('At Acme, a culture of innovation')
+    expect(textOf('<p><b>Hel</b><i>lo</i> wor<b>ld</b></p>')).toBe('Hello world')
+    expect(textOf(`<h2>${[...'Speed'].map((c) => `<span class="inline-block">${c}</span>`).join('')}</h2><p>Some text about it.</p>`)).toContain('## Speed')
+  })
+
+  it('a faint copy stacked behind each animated word is read once', () => {
+    const word = (w: string) => `<span class="mr-1 inline-block"><span class="absolute opacity-20">${w}</span><span style="opacity:0.2">${w}</span></span>`
+    expect(textOf(`<p>${['Over', '60', 'years'].map(word).join('')}</p>`)).toBe('Over 60 years')
+    expect(textOf('<p><span>bye</span> <span>bye</span></p>')).toBe('bye bye')
+  })
+
+  it('each news card is an entry of its own, with its label, source and date apart; test entries are left out', () => {
+    const card = (slug: string, source: string, date: string, title: string) =>
+      `<a href="/media/news/${slug}"><div><span class="absolute">news</span></div><div><div class="flex gap-2"><span>${source}</span><span>${date}</span></div><p>${title}</p></div></a>`
+    const text = textOf(card('plant-opens', 'Auto Weekly', '10th Aug, 2026', 'New plant opens') + card('dummyyyy', 'Desk', '18th Dec, 2026', 'Dummyyyy') + card('results', 'Mint', '4th Dec, 2025', 'Results are out'))
+    expect(text).toBe('[news Auto Weekly 10th Aug, 2026 New plant opens](https://site.test/media/news/plant-opens)\n\n[news Mint 4th Dec, 2025 Results are out](https://site.test/media/news/results)')
+    // A page about testing is not a test entry.
+    expect(textOf('<a href="/testing"><p>Our testing lab and what it measures</p></a>')).toContain('Our testing lab')
+  })
+
+  it("a short page keeps its own text, not the site's footer blurb", () => {
+    const blurb = 'Acme is a global manufacturer of precision parts. Founded in 1965, we pioneered production here and continue to deliver advanced engineering across many industries, for customers large and small, on every continent.'
+    const html = page('<h2>Aerospace</h2><p>Bearings for aircraft, built for extreme conditions.</p>', `<footer><div><h5>${blurb}</h5></div></footer>`)
+    expect(extractPage(html, 'https://site.test/aerospace').text).toBe('## Aerospace\n\nBearings for aircraft, built for extreme conditions.')
+  })
+
+  it('reads the date printed on an article, but not from links, listings or dates further down', () => {
+    const dateOf = (main: string) => extractPage(page(main), 'https://site.test/news/x').visibleDate
+    const body = '<p>The company opened a plant and hired many people this year.</p>'
+    expect(dateOf(`<h1>Plant opens</h1>${body}<div><span>18th Dec, 2026</span><span>10 min read</span></div><h2>More</h2><span>1 Jan 2020</span>`)).toBe('2026-12-18')
+    expect(dateOf(`<time datetime="2026-08-10T09:00:00Z">Monday</time><h1>Plant opens</h1>${body}`)).toBe('2026-08-10')
+    expect(dateOf(`<h1>News</h1><p>10 Aug 2026</p><p>One</p><p>7 Aug 2026</p><p>Two</p>`)).toBeNull()
+    expect(dateOf(`<h1>Plant opens</h1>${body}<a href="/news/y"><span>17th Dec, 2026</span></a>`)).toBeNull()
+    expect(dateOf(`${body}<span>18th Dec, 2026</span>`)).toBeNull()
+    expect(['December 5, 2026', 'Published on 5 Dec 2026', '31 Feb 2026', '05/06/2026', 'Since 5 Dec 2026'].map(parseDateText)).toEqual(['2026-12-05', '2026-12-05', null, null, null])
   })
 })
 

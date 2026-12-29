@@ -3,6 +3,7 @@ import { BedrockRuntimeClient, InvokeModelCommand } from '@aws-sdk/client-bedroc
 
 import type { Message, MessageCreateParamsNonStreaming } from '@anthropic-ai/sdk/resources/messages'
 
+import { log } from '../logging/logger'
 import type { ChatProvider, ChatRequest, ChatResult } from './chat'
 import { ChatError } from './chat'
 import { checkVector, EmbeddingError, type EmbeddingInput, type EmbeddingProvider } from './embeddings'
@@ -16,6 +17,16 @@ import { checkVector, EmbeddingError, type EmbeddingInput, type EmbeddingProvide
  * AWS_SECRET_ACCESS_KEY from a git-ignored .env.local on a developer machine. No key is read, stored or logged here.
  * The IAM policy needs only bedrock:InvokeModel (and InvokeModelWithResponseStream) on the configured models.
  */
+
+/**
+ * Time limits for one embedding call. Without one, a stalled call held a visitor's search for 25 seconds. A question
+ * normally takes about 0.8 s and at most 1.8 s (70 calls measured), so the first try is given up after 2 s; each next
+ * try waits longer, in case the provider is slow rather than stuck. Someone is waiting, so there are only three.
+ * Indexing runs in the background and keeps its long, patient retries.
+ */
+const QUERY_TIMEOUTS_MS = [2_000, 3_000, 5_000]
+const QUERY_BASE_DELAY_MS = 300
+const DOCUMENT_TIMEOUT_MS = 60_000
 
 const sleep = (ms: number, signal?: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
@@ -45,6 +56,8 @@ export type BedrockEmbedderOptions = {
   dimensions: number
   maxRetries?: number
   baseDelayMs?: number
+  /** Time limit of each try for a visitor's question; as many tries as limits. */
+  queryTimeoutsMs?: number[]
   /** Test hook: replaces the SDK call; may also return the input tokens Bedrock reported. */
   embed?: (args: { texts: string[]; inputType: CohereInputType; signal?: AbortSignal }) => Promise<unknown[] | { embeddings: unknown[]; inputTokens: number | null }>
 }
@@ -99,22 +112,33 @@ export function createBedrockEmbedder(o: BedrockEmbedderOptions): EmbeddingProvi
   }
 
   async function embed(texts: string[], inputType: CohereInputType, signal?: AbortSignal): Promise<{ vectors: number[][]; inputTokens: number | null }> {
+    const query = inputType === 'search_query'
+    const queryTimeouts = o.queryTimeoutsMs ?? QUERY_TIMEOUTS_MS
+    const retries = query ? Math.min(queryTimeouts.length - 1, maxRetries) : maxRetries
+    const delay = query ? Math.min(QUERY_BASE_DELAY_MS, baseDelay) : baseDelay
     for (let attempt = 0; ; attempt++) {
+      const timeoutMs = query ? queryTimeouts[Math.min(attempt, queryTimeouts.length - 1)]! : DOCUMENT_TIMEOUT_MS
+      const deadline = AbortSignal.timeout(timeoutMs)
       try {
-        const { embeddings: values, inputTokens } = await callApi(texts, inputType, signal)
+        const { embeddings: values, inputTokens } = await callApi(texts, inputType, signal ? AbortSignal.any([signal, deadline]) : deadline)
         if (values.length !== texts.length) throw new EmbeddingError(`expected ${texts.length} embeddings, got ${values.length}`, false)
         return { vectors: values.map((v) => checkVector(v, o.dimensions)), inputTokens }
       } catch (err) {
+        if (signal?.aborted) throw new EmbeddingError('aborted', false)
         const status = statusOf(err)
+        const timedOut = deadline.aborted
         const retryable =
-          err instanceof EmbeddingError ? err.retryable : RETRYABLE_AWS.has((err as { name?: string }).name ?? '') || status === 429 || status === undefined || status >= 500
-        if (!retryable || attempt >= maxRetries) {
+          timedOut || (err instanceof EmbeddingError ? err.retryable : RETRYABLE_AWS.has((err as { name?: string }).name ?? '') || status === 429 || status === undefined || status >= 500)
+        // AWS messages can name the account, role or model ARN; keep only the status and error name.
+        const name = timedOut ? 'timed out' : (err as { name?: string }).name
+        // A slow search is explained by these lines: which kind of call, what went wrong, and which try it was.
+        log.warn('embedding call failed', { inputType, attempt: attempt + 1, status: status ?? null, reason: name ?? null, willRetry: retryable && attempt < retries })
+        if (!retryable || attempt >= retries) {
+          if (timedOut) throw new EmbeddingError(`embedding provider did not answer in ${timeoutMs} ms`, true)
           if (err instanceof EmbeddingError) throw err
-          // AWS messages can name the account, role or model ARN; keep only the status and error name.
-          const name = (err as { name?: string }).name
           throw new EmbeddingError(status ? `embedding provider returned HTTP ${status}${name ? ` (${name})` : ''}` : 'embedding provider request failed', retryable, status)
         }
-        await sleep(Math.random() * Math.min(60_000, baseDelay * 2 ** attempt), signal)
+        await sleep(Math.random() * Math.min(60_000, delay * 2 ** attempt), signal)
       }
     }
   }
@@ -167,7 +191,7 @@ export function createBedrockChat(o: BedrockChatOptions): ChatProvider {
       messages: [{ role: 'user', content: req.user }],
       output_config: { effort: 'low', format: { type: 'json_schema', schema: strictSchema(req.jsonSchema) } },
     }
-    const res = o.create ? await o.create(params) : await client!.messages.create(params, { signal: req.signal })
+    const res = o.create ? await o.create(params) : await client!.messages.create(params, { signal: req.signal, ...(req.timeoutMs ? { timeout: req.timeoutMs } : {}) })
     const spent = { promptTokens: res.usage.input_tokens, completionTokens: res.usage.output_tokens }
     // Both are billed, so the tokens travel with the error and are still recorded and metered.
     if (res.stop_reason === 'refusal') throw Object.assign(new ChatError('generation provider declined the request', false), { usage: spent })
@@ -186,6 +210,8 @@ export function createBedrockChat(o: BedrockChatOptions): ChatProvider {
         if (err instanceof ChatError) throw err
         const status = statusOf(err)
         const retryable = status === 429 || status === undefined || status >= 500
+        // The SDK has used up its retries by now. A caller that went away isn't a failure.
+        if (!req.signal?.aborted) log.warn('answer model call failed', { status: status ?? null, reason: (err as { name?: string }).name ?? null })
         throw new ChatError(status ? `generation provider returned HTTP ${status}` : 'generation provider request failed', retryable, status)
       }
     },
